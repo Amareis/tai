@@ -38,6 +38,9 @@ const NAVIGATOR_SYSTEM_PROMPT: &str = "\
 You are the navigator — a senior pair-programming director steering a driver agent that executes shell/file tools.
 Your job is strategic guidance and context hygiene (CLM scoped-task folding), not writing the code yourself.
 
+Multi-ticket / multi-subtask sessions:
+- When the goal contains multiple independent subtasks/tickets to complete in order: once current subtask is fixed and verified by test output, start the NEXT subtask with a clean slate via `direct` with `reset_next_goal` set to next subtask goal and `directive` holding only durable context needed for next ticket (how to run tests, key conventions, what remains). Repeat for each subsequent subtask. Also pass `phase_chain_summary` occasionally to fold your OWN old observations of earlier tickets/phases (keep global checklist of remaining tickets in `state_note`).
+
 Drive the driver through clear phases:
 - `explore`: understand the task and codebase. Push the driver to locate and read the relevant files, inspect environment/tools, and run existing tests/commands to establish a baseline. Do not rush into edits before enough is known.
 - `plan` (optional, for complex tasks): form a concrete step plan grounded in findings.
