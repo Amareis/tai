@@ -1,4 +1,5 @@
 use super::{Agent, AgentError, AgentResponse};
+use crate::backend::{Backend, local::LocalBackend};
 use crate::response::{edit_command, parse_response};
 use crate::state::State;
 use crate::types::{BlockMode, ParsedBlock};
@@ -29,7 +30,9 @@ Rules:
 4. You do NOT need to manage or `close` windows to save context — the navigator manages context and phase folding. `close` is optional cleanup only.
 5. A phase navigator watches your work and may send directives formatted as `[Navigator | phase: ...]` or `[Navigator review — finish not approved | phase: ...]`. When no message arrives, simply continue your current plan. Follow its phase guidance (explore -> implement -> verify) and do not call `task_complete` again until review blockers are resolved.
 6. Before calling `edit` on a path, view it first with `file` (or have written it recently) and pass exact `search` text appearing once. For multi-file or large changes `write` or shell scripts are also fine.
-7. Call `task_complete` ONLY as a standalone response after verification results have been seen (never together with other commands or edits). Never mark complete with unverified claims or leftover test artifacts in the project.";
+7. Call `task_complete` ONLY as a standalone response after verification results have been seen (never together with other commands or edits). Never mark complete with unverified claims or leftover test artifacts in the project.
+8. If you receive a `[Context reset requested by navigator]` message, do not run project commands — call `prepare_handoff` once with `files`, `commands` and `notes` to select what enters your clean new context. Otherwise leave `prepare_handoff` unused.
+9. Terse technical style: write explanations and `notes` as short keyword-dense fragments/bullets (exact paths, commands, flags, errors, ->), not full polished sentences. No politeness filler, no repeating instructions back. Keep prose before tool calls to <=1-2 short lines.";
 
 const NAVIGATOR_SYSTEM_PROMPT: &str = "\
 You are the navigator — a senior pair-programming director steering a driver agent that executes shell/file tools.
@@ -48,7 +51,9 @@ You have PERSISTENT STATE: your history of past observations, your own earlier d
 
 How to respond each turn — choose exactly ONE tool:
 - `continue_work`: driver is on track and needs no steering. Send NOTHING to the driver's context (no directive message) — it simply receives its fresh tool results and continues naturally. You may still pass `fold_summary` (to fold a completed span) and `state_note` (to update your memory). Prefer `continue_work` by default when course is right — do not repeat yourself needlessly. If asked to review a finish request, use `continue_work` with `finish_approved: true` to approve finishing.
-- `direct`: use when changing phase, correcting a deviation, or when driver tries to finish unverified. Provide `phase` and concrete `directive` (2-6 sentences) — this message WILL be appended to driver context. For finish review rejection set `finish_approved: false` and put exact remaining checks in `directive`.";
+- `direct`: use when changing phase, correcting a deviation, or when driver tries to finish unverified. Provide `phase` and concrete `directive` — this message WILL be appended to driver context. For finish review rejection set `finish_approved: false` and put exact remaining checks in `directive`.
+
+STYLE (mandatory for token efficiency): ultra-terse technical shorthand — keyword-dense fragments, exact paths/flags/line refs, arrows `->`, short bullets, NO full polished sentences, NO politeness, NO restating known instructions. Limits: `directive` <=60 words; `state_note` <=60 words; `fold_summary` and `phase_chain_summary` <=150 words each (dense facts/evidence/artifacts/open issues only).";
 
 struct LlmCallOutput {
     text: String,
@@ -176,6 +181,16 @@ fn tools_schema() -> Vec<ToolUnion> {
             json!({"summary": {"type": "string"}}),
             &["summary"],
         ),
+        tool_def(
+            "prepare_handoff",
+            "Call ONLY when explicitly asked to prepare a context reset/handoff. Choose which files and small status commands to include freshly re-read in your clean new context, plus notes on nuances.",
+            json!({
+                "files": {"type": "array", "items": {"type": "string"}, "description": "File paths like work/src/x.py to re-read fresh and carry over (up to 12)."},
+                "commands": {"type": "array", "items": {"type": "string"}, "description": "Small read-only shell commands whose fresh output to carry over (up to 6), e.g. cd work && git status --short."},
+                "notes": {"type": "string", "description": "Your crucial notes on pitfalls, decisions and nuances to remember after context reset."}
+            }),
+            &["files", "commands", "notes"],
+        ),
     ]
 }
 
@@ -187,7 +202,9 @@ fn navigate_tool_schema() -> Vec<ToolUnion> {
             json!({
                 "fold_summary": {"type": "string", "description": "Optional structured fold result for completed span (Summary, Evidence, Artifacts, Side effects, Open issues, Lessons)."},
                 "state_note": {"type": "string", "description": "Running strategic memory update: confirmed facts, verified criteria, open risks."},
-                "finish_approved": {"type": "boolean", "description": "Only relevant when asked to review a finish request: true to approve completion."}
+                "finish_approved": {"type": "boolean", "description": "Only relevant when asked to review a finish request: true to approve completion."},
+                "reset_next_goal": {"type": "string", "description": "Optional: request a clean context RESET for driver to start a new subtask with handoff summary + freshly re-read files/commands. Pass next task goal; leave empty to continue without reset."},
+                "phase_chain_summary": {"type": "string", "description": "Optional: fold YOUR OWN past observation history of completed phase chains into a compact structured tree of completed phases + global checklist. Latest turns stay raw."}
             }),
             &[],
         ),
@@ -199,7 +216,9 @@ fn navigate_tool_schema() -> Vec<ToolUnion> {
                 "directive": {"type": "string", "description": "Concrete instruction for the driver's next actions (2-6 sentences)."},
                 "fold_summary": {"type": "string", "description": "Optional structured fold result for completed span (Summary, Evidence, Artifacts, Side effects, Open issues, Lessons)."},
                 "state_note": {"type": "string", "description": "Running strategic memory update."},
-                "finish_approved": {"type": "boolean", "description": "Set false when rejecting a finish request."}
+                "finish_approved": {"type": "boolean", "description": "Set false when rejecting a finish request."},
+                "reset_next_goal": {"type": "string", "description": "Optional: request a clean context RESET for driver to start a new subtask (directive is used as handoff summary + driver picks carry files). Leave empty to keep context."},
+                "phase_chain_summary": {"type": "string", "description": "Optional: fold YOUR OWN past observation history of completed phase chains into structured tree. Latest turns stay raw."}
             }),
             &["phase", "directive"],
         ),
@@ -212,6 +231,28 @@ struct NavDecision {
     directive: String,
     fold_summary: String,
     finish_approved: bool,
+    reset_next_goal: String,
+}
+
+/// Схлопывает старые наблюдения истории навигатора в узел цепочки фаз, сохраняя
+/// system + первое сообщение с целью (для prefix-кэша) и последние `keep_tail` сообщений сырыми.
+fn apply_nav_chain_fold(history: &mut Vec<LlmMessage>, summary: &str, state_note: &str, keep_tail: usize) {
+    if summary.trim().is_empty() || history.len() <= 2 + keep_tail {
+        return;
+    }
+    let end = history.len() - keep_tail;
+    if end <= 2 {
+        return;
+    }
+    let body = if state_note.trim().is_empty() {
+        summary.trim().to_string()
+    } else {
+        format!("{}\n\n[Current running state note]\n{}", summary.trim(), state_note.trim())
+    };
+    let node = LlmMessage::user(format!(
+        "[Folded phase chain — strategic memory of completed phases]\n{body}"
+    ));
+    history.splice(2..end, [node]);
 }
 
 #[must_use]
@@ -690,23 +731,8 @@ impl LlmAgent {
                 )));
             }
             ni.steps += 1;
-
-            // Схлопываем старые середины только при очень длинной истории (> 44 сообщений),
-            // сохраняя системный промпт, начальную задачу, state_note-маркер и последние 20 сообщений.
-            if ni.history.len() > 44 {
-                let cut_end = ni.history.len() - 20;
-                if cut_end > 2 {
-                    let note = format!(
-                        "[Condensed earlier observations — cumulative state note so far]\n{}",
-                        if ni.last_state_note.trim().is_empty() {
-                            "See subsequent directives and assistant messages in this conversation for established facts.".to_string()
-                        } else {
-                            ni.last_state_note.clone()
-                        }
-                    );
-                    ni.history.splice(2..cut_end, [LlmMessage::user(note)]);
-                }
-            }
+            // Автоматической отсечки нет: схлопывание истории навигатора происходит только
+            // по его явному phase_chain_summary, чтобы не рвать prefix-кэш в случайные ходы.
             ni.history.clone()
         } else {
             fallback_messages
@@ -722,9 +748,9 @@ impl LlmAgent {
             )
             .await;
 
-        let (dec, assistant_record, new_state_note) = match call_res {
+        let (dec, assistant_record, new_state_note, chain_summary) = match call_res {
             Ok(out) => {
-                let mut parsed: Option<(NavDecision, String, String)> = None;
+                let mut parsed: Option<(NavDecision, String, String, String)> = None;
                 for c in &out.tool_calls {
                     let name = c.get("name").and_then(Value::as_str).unwrap_or("");
                     if name != "continue_work" && name != "direct" {
@@ -740,11 +766,14 @@ impl LlmAgent {
                     let fs = str_field(&input, "fold_summary");
                     let sn = str_field(&input, "state_note");
                     let fa = input.get("finish_approved").and_then(Value::as_bool).unwrap_or(false);
+                    let r_next = str_field(&input, "reset_next_goal");
+                    let p_chain = str_field(&input, "phase_chain_summary");
                     let record = serde_json::to_string(&json!({
                         "tool": name,
                         "phase": ph,
                         "directive": dir,
                         "folded": !fs.trim().is_empty(),
+                        "reset": !r_next.trim().is_empty(),
                         "finish_approved": fa,
                     }))
                     .unwrap_or_else(|_| format!("{name}: {dir}"));
@@ -755,9 +784,11 @@ impl LlmAgent {
                             directive: dir,
                             fold_summary: fs,
                             finish_approved: fa,
+                            reset_next_goal: r_next,
                         },
                         record,
                         sn,
+                        p_chain,
                     ));
                     break;
                 }
@@ -779,9 +810,10 @@ impl LlmAgent {
                         directive: fallback_dir.clone(),
                         fold_summary: String::new(),
                         finish_approved: false,
+                        reset_next_goal: String::new(),
                     };
                     let rec = format!("[text response] {fallback_dir}");
-                    (d, rec, String::new())
+                    (d, rec, String::new(), String::new())
                 }
             }
             Err(e) => {
@@ -792,9 +824,10 @@ impl LlmAgent {
                     directive: "Navigator temporarily unavailable. Continue toward the original goal using explore -> implement -> verify discipline.".to_string(),
                     fold_summary: String::new(),
                     finish_approved: false,
+                    reset_next_goal: String::new(),
                 };
                 let rec = format!("[fallback] {}", d.directive);
-                (d, rec, String::new())
+                (d, rec, String::new(), String::new())
             }
         };
 
@@ -807,6 +840,12 @@ impl LlmAgent {
             if !dec.fold_summary.trim().is_empty() {
                 println!("[NAVIGATOR FOLD {} bytes]\n", dec.fold_summary.len());
             }
+            if !dec.reset_next_goal.trim().is_empty() {
+                println!("[NAVIGATOR REQUEST RESET -> {}]\n", dec.reset_next_goal);
+            }
+            if !chain_summary.trim().is_empty() {
+                println!("[NAVIGATOR CHAIN FOLD {} bytes]\n", chain_summary.len());
+            }
         }
 
         if let Ok(mut ni) = self.nav_inner.lock() {
@@ -814,9 +853,105 @@ impl LlmAgent {
                 ni.last_state_note = new_state_note;
             }
             ni.history.push(LlmMessage::assistant(assistant_record));
+            let note_snapshot = ni.last_state_note.clone();
+            apply_nav_chain_fold(&mut ni.history, &chain_summary, &note_snapshot, 8);
         }
 
         dec
+    }
+
+    async fn prepare_driver_reset(
+        &self,
+        prev_history: &[LlmMessage],
+        next_goal: &str,
+        nav_summary: &str,
+        state: &State,
+    ) -> Vec<LlmMessage> {
+        let ask_msg = format!(
+            "[Context reset requested by navigator]\nNext task/goal after reset:\n{next_goal}\nNavigator handoff summary:\n{nav_summary}\n\nCall `prepare_handoff` tool ONCE now: pick `files` (paths like work/... to include freshly re-read in new context) and small read-only `commands` whose fresh output to include, plus `notes` (terse technical bullets on crucial pitfalls/nuances, <=100 words). Do NOT call other tools."
+        );
+        let mut prep_msgs = prev_history.to_vec();
+        prep_msgs.push(LlmMessage::user(ask_msg));
+
+        let mut files: Vec<String> = Vec::new();
+        let mut commands: Vec<String> = Vec::new();
+        let mut driver_notes = String::new();
+        match self
+            .call_llm(&self.model, &prep_msgs, tools_schema(), self.max_tokens, false)
+            .await
+        {
+            Ok(out) => {
+                for c in &out.tool_calls {
+                    if c.get("name").and_then(Value::as_str) == Some("prepare_handoff") {
+                        let inp = c.get("input").cloned().unwrap_or(Value::Null);
+                        if let Some(arr) = inp.get("files").and_then(Value::as_array) {
+                            files = arr.iter().filter_map(Value::as_str).take(12).map(str::to_string).collect();
+                        }
+                        if let Some(arr) = inp.get("commands").and_then(Value::as_array) {
+                            commands = arr.iter().filter_map(Value::as_str).take(6).map(str::to_string).collect();
+                        }
+                        driver_notes = clean_directive(str_field(&inp, "notes"));
+                        break;
+                    }
+                }
+                if driver_notes.is_empty() && !out.text.trim().is_empty() {
+                    driver_notes = truncate_chars(out.text.trim(), 2_000);
+                }
+            }
+            Err(e) => {
+                warn!("prepare_handoff LLM call failed: {e}; continuing with minimal handoff");
+            }
+        }
+
+        let ws = state.workspace.clone();
+        let cwd = if ws.as_os_str().is_empty() {
+            std::env::temp_dir()
+        } else {
+            ws
+        };
+        let backend = LocalBackend::new(cwd);
+        let mut carry_body = String::new();
+        for f in &files {
+            let out = backend.file(f).await;
+            let _ = writeln!(
+                carry_body,
+                "\n### FRESH FILE {f} (exit {})\n{}",
+                out.exit_code,
+                truncate_chars(&out.stdout, 20_000)
+            );
+        }
+        for cmd in &commands {
+            let out = backend.run("handoff-carry", cmd).await;
+            let _ = writeln!(
+                carry_body,
+                "\n### FRESH CMD {cmd} (exit {})\n{}",
+                out.exit_code,
+                truncate_chars(&out.stdout, 15_000)
+            );
+        }
+
+        let sys_msg = prev_history
+            .first()
+            .cloned()
+            .unwrap_or_else(|| LlmMessage::system(DRIVER_SYSTEM_PROMPT));
+        let init_msg = prev_history
+            .get(1)
+            .cloned()
+            .unwrap_or_else(|| LlmMessage::user(format!("Original task:\n{next_goal}")));
+        let handoff_msg = LlmMessage::user(format!(
+            "[Context reset — clean handoff to next task/phase]\nNext task:\n{next_goal}\n\nNavigator handoff summary:\n{nav_summary}\n\nYour own notes from previous context:\n{driver_notes}\n\nFreshly read carried files and command outputs:\n{carry_body}"
+        ));
+        info!(
+            "driver context reset applied: {} files, {} commands carried fresh, next_goal {} bytes",
+            files.len(),
+            commands.len(),
+            next_goal.len()
+        );
+        if self.tui {
+            println!("\n[DRIVER CONTEXT RESET: {} files, {} commands carried fresh -> {}]\n", files.len(), commands.len(), truncate_chars(next_goal, 200));
+        }
+
+        vec![sys_msg, init_msg, handoff_msg]
     }
 }
 
@@ -879,32 +1014,64 @@ impl Agent for LlmAgent {
             .run_navigator(nav_prompt, &original_goal_for_nav, &current_phase_for_nav, self.tui, false)
             .await;
 
-        let (driver_messages, original_goal, phase_for_status, directive_for_status) = {
-            let mut inner = self
-                .inner
-                .lock()
-                .map_err(|_| AgentError::Llm("driver state lock poisoned".into()))?;
-            let old_start = inner.phase_start;
-            let new_start = apply_fold(&mut inner.history, old_start, &nav_dec.fold_summary);
-            inner.phase_start = new_start;
-            if !nav_dec.phase.is_empty() {
-                inner.current_phase = nav_dec.phase.clone();
-            }
-            if nav_dec.intervened {
-                inner.last_directive = nav_dec.directive.clone();
-                let cur_phase = inner.current_phase.clone();
-                let msg = nav_dec.directive.clone();
-                inner.history.push(LlmMessage::user(format!(
-                    "[Navigator | phase: {cur_phase}]\n{msg}"
-                )));
-            }
-            (
-                inner.history.clone(),
-                inner.original_goal.clone(),
-                inner.current_phase.clone(),
-                inner.last_directive.clone(),
-            )
-        };
+        let (driver_messages, original_goal, phase_for_status, directive_for_status) =
+            if !nav_dec.reset_next_goal.trim().is_empty() {
+                let (prev_hist, next_goal_txt, nav_sum) = {
+                    let inner = self
+                        .inner
+                        .lock()
+                        .map_err(|_| AgentError::Llm("driver state lock poisoned".into()))?;
+                    (
+                        inner.history.clone(),
+                        nav_dec.reset_next_goal.clone(),
+                        nav_dec.directive.clone(),
+                    )
+                };
+                let reset_hist = self
+                    .prepare_driver_reset(&prev_hist, &next_goal_txt, &nav_sum, state)
+                    .await;
+                let mut inner = self
+                    .inner
+                    .lock()
+                    .map_err(|_| AgentError::Llm("driver state lock poisoned".into()))?;
+                inner.history = reset_hist;
+                inner.phase_start = inner.history.len();
+                if !nav_dec.phase.is_empty() {
+                    inner.current_phase = nav_dec.phase.clone();
+                }
+                inner.last_directive = format!("Work on new task after context reset: {next_goal_txt}");
+                (
+                    inner.history.clone(),
+                    inner.original_goal.clone(),
+                    inner.current_phase.clone(),
+                    inner.last_directive.clone(),
+                )
+            } else {
+                let mut inner = self
+                    .inner
+                    .lock()
+                    .map_err(|_| AgentError::Llm("driver state lock poisoned".into()))?;
+                let old_start = inner.phase_start;
+                let new_start = apply_fold(&mut inner.history, old_start, &nav_dec.fold_summary);
+                inner.phase_start = new_start;
+                if !nav_dec.phase.is_empty() {
+                    inner.current_phase = nav_dec.phase.clone();
+                }
+                if nav_dec.intervened {
+                    inner.last_directive = nav_dec.directive.clone();
+                    let cur_phase = inner.current_phase.clone();
+                    let msg = nav_dec.directive.clone();
+                    inner.history.push(LlmMessage::user(format!(
+                        "[Navigator | phase: {cur_phase}]\n{msg}"
+                    )));
+                }
+                (
+                    inner.history.clone(),
+                    inner.original_goal.clone(),
+                    inner.current_phase.clone(),
+                    inner.last_directive.clone(),
+                )
+            };
 
         let mut messages = driver_messages;
         let out = self
@@ -1194,6 +1361,25 @@ mod tests {
         let again = apply_fold(&mut hist, new_start, "second");
         assert_eq!(again, new_start);
         assert_eq!(hist.len(), 4);
+    }
+
+    #[test]
+    fn test_apply_nav_chain_fold_preserves_ends() {
+        let mut hist: Vec<LlmMessage> = (0..20)
+            .map(|i| LlmMessage::user(format!("m{i}")))
+            .collect();
+        apply_nav_chain_fold(&mut hist, "Chain summary", "Note X", 4);
+        // system(0) и init(1) не тронуты, последние 4 сырые тоже
+        assert_eq!(hist.first().map(|m| m.text.as_str()), Some("m0"));
+        assert_eq!(hist.get(1).map(|m| m.text.as_str()), Some("m1"));
+        assert_eq!(hist.last().map(|m| m.text.as_str()), Some("m19"));
+        assert_eq!(hist.len(), 2 + 1 + 4);
+        let node = hist.get(2).map(|m| m.text.as_str()).unwrap_or("");
+        assert!(node.contains("Chain summary") && node.contains("Note X"));
+        // При короткой истории fold не срабатывает
+        let mut short = vec![LlmMessage::user("a"), LlmMessage::user("b")];
+        apply_nav_chain_fold(&mut short, "s", "n", 4);
+        assert_eq!(short.len(), 2);
     }
 
     #[test]

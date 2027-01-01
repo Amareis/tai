@@ -1,6 +1,7 @@
 use crate::backend::CmdOutput;
 use crate::types::ParsedBlock;
 use std::collections::HashMap;
+use std::path::PathBuf;
 
 #[derive(Debug, Clone, Default)]
 pub struct State {
@@ -11,6 +12,7 @@ pub struct State {
     pub tick_n: u64,
     pub task: String,
     pub is_completed: bool,
+    pub workspace: PathBuf,
 }
 
 impl State {
@@ -30,6 +32,7 @@ impl State {
             tick_n,
             task: String::new(),
             is_completed: false,
+            workspace: PathBuf::new(),
         }
     }
 

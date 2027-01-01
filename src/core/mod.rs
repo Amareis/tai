@@ -66,6 +66,7 @@ impl Server {
 
             let mut state = State::build(system, instructions, segments, outputs, tick);
             state.task.clone_from(&response.task);
+            state.workspace = self.session.workspace().to_path_buf();
             (state, response)
         };
 
