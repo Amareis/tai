@@ -31,7 +31,7 @@ Rules:
 5. Steering-wheel ownership: YOU hold the steering wheel and own technical execution. A navigator watches and may send notes formatted as `[Navigator | phase: ...]` or `[Navigator review — finish not approved | phase: ...]`. Treat its notes as strategic recommendations about goals, priorities and acceptance criteria — NEVER as binding orders on which specific tool, command, regex or edit call to make. If a note prescribes a technically wrong command/regex, tells you to skip reading files, or contradicts what you actually see on disk, ignore its technique and do the technically correct thing (briefly note why in 1 short clause). Do not call `task_complete` again until review blockers are resolved.
 6. Before calling `edit` on a path, ALWAYS verify current content by reading the file (or fresh diff/snippet you just saw this turn). Never edit blindly from memory or from a stale handoff snippet just because someone asked you not to read. Pass exact `search` text appearing once.
 7. Call `task_complete` ONLY as a standalone response after verification results have been seen (never together with other commands or edits). Never mark complete with unverified claims or leftover test artifacts in the project.
-8. If you receive a `[Context reset requested by navigator]` message, do not run project commands — call `prepare_handoff` once with `files`, `commands` and `notes` to select what enters your clean new context. Otherwise leave `prepare_handoff` unused.
+8. Context resets are decided ONLY by the navigator — never decide on your own to wipe context or start from scratch because you feel confused. If you receive a `[Context reset requested by navigator]` message, the decision is final: call `prepare_handoff` ONCE with non-empty `files` (key source files needed for the next task, paths like `work/src/...`) and `commands` (small read-only status checks), plus terse `notes` on verified progress and pitfalls. Never answer with prose only and never intentionally choose an empty carry. Otherwise leave `prepare_handoff` unused.
 9. Terse technical style: write explanations and `notes` as short keyword-dense fragments/bullets (exact paths, commands, flags, errors, ->), not full polished sentences. No politeness filler, no repeating instructions back. Keep prose before tool calls to <=1-2 short lines.
 10. Messages starting with `[Navigator question` are socratic questions from a critic about rationale or alternatives, NOT orders. Answer briefly (verify against code/tests first if unsure), weigh any `Alternatives` (you may pick a different option of your own), then act as you judge technically best — if you reject a suggested alternative, explain why in 1 short clause.";
 
@@ -203,7 +203,7 @@ fn tools_schema() -> Vec<ToolUnion> {
         ),
         tool_def(
             "prepare_handoff",
-            "Call ONLY when explicitly asked to prepare a context reset/handoff. Choose which files and small status commands to include freshly re-read in your clean new context, plus notes on nuances.",
+            "Call ONLY when explicitly asked by navigator to prepare a context reset/handoff (reset decision is final — never refuse or start from empty context). Choose which files (non-empty) and small status commands to include freshly re-read in your clean new context, plus notes on nuances.",
             json!({
                 "files": {"type": "array", "items": {"type": "string"}, "description": "File paths like work/src/x.py to re-read fresh and carry over (up to 12)."},
                 "commands": {"type": "array", "items": {"type": "string"}, "description": "Small read-only shell commands whose fresh output to carry over (up to 6), e.g. cd work && git status --short."},
@@ -383,24 +383,52 @@ fn defer_bundled_complete(resp: &mut AgentResponse) -> bool {
 }
 
 fn assistant_history_text(out: &LlmCallOutput) -> String {
-    if !out.text.trim().is_empty() {
-        return out.text.trim().to_string();
+    let mut s = out.text.trim().to_string();
+    if !out.tool_calls.is_empty() {
+        if !s.is_empty() {
+            s.push_str("\n\n");
+        }
+        s.push_str("[Your tool calls this turn — you made these calls yourself]\n");
+        for c in &out.tool_calls {
+            let name = c.get("name").and_then(Value::as_str).unwrap_or("unknown");
+            let inp = c.get("input").cloned().unwrap_or(Value::Null);
+            let rendered = serde_json::to_string(&inp).unwrap_or_else(|_| inp.to_string());
+            let _ = writeln!(s, "- {name} {}", truncate_chars(&rendered, 16_000));
+        }
     }
-    let calls: Vec<String> = out
-        .tool_calls
-        .iter()
-        .filter_map(|c| {
-            c.get("name").and_then(Value::as_str).map(|n| {
-                let inp = c.get("input").map_or_else(|| "{}".into(), ToString::to_string);
-                format!("{n}({})", truncate_chars(&inp, 200))
-            })
-        })
-        .collect();
-    if calls.is_empty() {
+    if s.is_empty() {
         "(no output)".to_string()
     } else {
-        format!("[Tool calls] {}", calls.join("; "))
+        s
     }
+}
+
+#[must_use]
+fn parse_prepare_handoff_input(input: &Value) -> (Vec<String>, Vec<String>, String) {
+    let arr_strings = |key: &str, max: usize| -> Vec<String> {
+        input
+            .get(key)
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .take(max)
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let files = arr_strings("files", 12);
+    let commands = arr_strings("commands", 6);
+    let notes = clean_directive(str_field(input, "notes"));
+    (files, commands, notes)
+}
+
+#[must_use]
+fn handoff_carry_is_empty(files: &[String], commands: &[String]) -> bool {
+    files.is_empty() && commands.is_empty()
 }
 
 fn response_from_tools(out: LlmCallOutput) -> AgentResponse {
@@ -558,12 +586,20 @@ impl LlmAgent {
         let mut body = String::from("Tool results from executed commands:\n");
         for w in windows {
             if let Some(out) = state.outputs.get(w) {
-                let _ = writeln!(
-                    body,
-                    "\n### [{w}]\n{}\nexit {}",
-                    truncate_chars(&out.stdout, MAX_WINDOW_CHARS),
-                    out.exit_code
-                );
+                if out.stdout.trim().is_empty() {
+                    let _ = writeln!(
+                        body,
+                        "\n### [{w}]\n(command/edit completed with empty stdout, exit {})",
+                        out.exit_code
+                    );
+                } else {
+                    let _ = writeln!(
+                        body,
+                        "\n### [{w}]\n{}\nexit {}",
+                        truncate_chars(&out.stdout, MAX_WINDOW_CHARS),
+                        out.exit_code
+                    );
+                }
             } else {
                 let _ = writeln!(body, "\n### [{w}]\n(closed or produced no cached output)");
             }
@@ -592,7 +628,7 @@ impl LlmAgent {
         messages: &[LlmMessage],
         tools: Vec<ToolUnion>,
         max_tokens: i64,
-        force_tool: bool,
+        tool_choice: Option<ToolChoice>,
     ) -> Result<LlmCallOutput, AgentError> {
         info!("llm: building request for model '{}'", model);
 
@@ -614,8 +650,8 @@ impl LlmAgent {
         if !tools.is_empty() {
             params = params.tools(tools);
         }
-        if force_tool {
-            params = params.tool_choice(ToolChoice::any());
+        if let Some(tc) = tool_choice {
+            params = params.tool_choice(tc);
         }
 
         info!("llm: creating stream...");
@@ -793,7 +829,7 @@ impl LlmAgent {
                 &messages,
                 navigate_tool_schema(),
                 self.nav_max_tokens,
-                true,
+                Some(ToolChoice::any()),
             )
             .await;
 
@@ -954,46 +990,90 @@ impl LlmAgent {
         dec
     }
 
-    async fn prepare_driver_reset(
-        &self,
-        prev_history: &[LlmMessage],
-        next_goal: &str,
-        nav_summary: &str,
-        state: &State,
-    ) -> Vec<LlmMessage> {
-        let ask_msg = format!(
-            "[Context reset requested by navigator]\nNext task/goal after reset:\n{next_goal}\nNavigator handoff summary:\n{nav_summary}\n\nCall `prepare_handoff` tool ONCE now: pick `files` (paths like work/... to include freshly re-read in new context) and small read-only `commands` whose fresh output to include, plus `notes` (terse technical bullets on crucial pitfalls/nuances, <=100 words). Do NOT call other tools."
-        );
-        let mut prep_msgs = prev_history.to_vec();
-        prep_msgs.push(LlmMessage::user(ask_msg));
-
-        let mut files: Vec<String> = Vec::new();
-        let mut commands: Vec<String> = Vec::new();
-        let mut driver_notes = String::new();
+    async fn call_prepare_handoff(&self, prep_msgs: &[LlmMessage]) -> (bool, Vec<String>, Vec<String>, String) {
         match self
-            .call_llm(&self.model, &prep_msgs, tools_schema(), self.max_tokens, false)
+            .call_llm(
+                &self.model,
+                prep_msgs,
+                tools_schema(),
+                self.max_tokens,
+                Some(ToolChoice::tool("prepare_handoff")),
+            )
             .await
         {
             Ok(out) => {
                 for c in &out.tool_calls {
                     if c.get("name").and_then(Value::as_str) == Some("prepare_handoff") {
                         let inp = c.get("input").cloned().unwrap_or(Value::Null);
-                        if let Some(arr) = inp.get("files").and_then(Value::as_array) {
-                            files = arr.iter().filter_map(Value::as_str).take(12).map(str::to_string).collect();
-                        }
-                        if let Some(arr) = inp.get("commands").and_then(Value::as_array) {
-                            commands = arr.iter().filter_map(Value::as_str).take(6).map(str::to_string).collect();
-                        }
-                        driver_notes = clean_directive(str_field(&inp, "notes"));
-                        break;
+                        let (files, commands, notes) = parse_prepare_handoff_input(&inp);
+                        return (true, files, commands, notes);
                     }
                 }
-                if driver_notes.is_empty() && !out.text.trim().is_empty() {
-                    driver_notes = truncate_chars(out.text.trim(), 2_000);
-                }
+                (false, Vec::new(), Vec::new(), truncate_chars(out.text.trim(), 2_000))
             }
             Err(e) => {
-                warn!("prepare_handoff LLM call failed: {e}; continuing with minimal handoff");
+                warn!("prepare_handoff LLM call failed: {e}");
+                (false, Vec::new(), Vec::new(), String::new())
+            }
+        }
+    }
+
+    async fn prepare_driver_reset(
+        &self,
+        prev_history: &[LlmMessage],
+        next_goal: &str,
+        nav_summary: &str,
+        original_goal: &str,
+        state: &State,
+    ) -> Vec<LlmMessage> {
+        let ask_msg = format!(
+            "[Context reset requested by navigator]\nNext task/goal after reset:\n{next_goal}\nNavigator handoff summary:\n{nav_summary}\n\nThis reset decision is FINAL and belongs to the navigator — do NOT refuse it, do NOT try to start from an empty context and do NOT run project commands. Call `prepare_handoff` ONCE now with non-empty `files` (paths like work/... to re-read fresh in the new context), small read-only `commands` (status checks), and `notes` (terse technical bullets on verified progress, pitfalls, <=100 words)."
+        );
+        let mut prep_msgs = prev_history.to_vec();
+        prep_msgs.push(LlmMessage::user(ask_msg));
+
+        let (got_tool, mut files, mut commands, mut driver_notes) =
+            self.call_prepare_handoff(&prep_msgs).await;
+
+        if !got_tool || handoff_carry_is_empty(&files, &commands) {
+            warn!(
+                "invalid/empty handoff from driver (got_tool={got_tool}, files={}, commands={}) — requesting blocking navigator handoff review",
+                files.len(),
+                commands.len()
+            );
+            let review_obs = format!(
+                "Driver produced an INVALID or EMPTY handoff for the context reset you requested (got_prepare_handoff_tool={got_tool}, carry_files={}, carry_commands={}, notes_empty={}).\nNext goal after reset:\n{next_goal}\nYour handoff summary so far:\n{nav_summary}\n\nBlocking handoff review: in `directive` state concisely which concrete files/criteria or state MUST be carried so the next context is NOT blind (or explicitly justify minimal carry with detailed notes). Never dictate shell scripts.",
+                files.len(),
+                commands.len(),
+                driver_notes.trim().is_empty(),
+            );
+            let review_dec = self
+                .run_navigator(review_obs, original_goal, "verify", self.tui, false)
+                .await;
+            let review_note = if review_dec.directive.trim().is_empty() {
+                "Select concrete non-empty `files` relevant to the next task and add technical `notes`.".to_string()
+            } else {
+                review_dec.directive.trim().to_string()
+            };
+
+            prep_msgs.push(LlmMessage::assistant("[Called prepare_handoff with empty/invalid carry]"));
+            prep_msgs.push(LlmMessage::user(format!(
+                "[Navigator handoff review — empty handoff rejected]\n{review_note}\n\nCall `prepare_handoff` again now with non-empty `files` and concrete technical `notes`."
+            )));
+            let (got2, files2, commands2, notes2) = self.call_prepare_handoff(&prep_msgs).await;
+            info!(
+                "handoff retry after navigator review: got_tool={got2}, files={} (was {}), commands={} (was {})",
+                files2.len(),
+                files.len(),
+                commands2.len(),
+                commands.len()
+            );
+            if got2 || got_tool {
+                files = files2;
+                commands = commands2;
+                if !notes2.trim().is_empty() {
+                    driver_notes = notes2;
+                }
             }
         }
 
@@ -1005,6 +1085,21 @@ impl LlmAgent {
         };
         let backend = LocalBackend::new(cwd);
         let mut carry_body = String::new();
+        if files.is_empty() && commands.is_empty() {
+            warn!("handoff still has 0 files and 0 commands after review — injecting deterministic git status/diff fallback");
+            for cmd in ["git status --short", "git diff --stat"] {
+                let out = backend.run("handoff-fallback", cmd).await;
+                let _ = writeln!(
+                    carry_body,
+                    "\n### FALLBACK FRESH CMD {cmd} (exit {})\n{}",
+                    out.exit_code,
+                    truncate_chars(&out.stdout, 15_000)
+                );
+            }
+            if driver_notes.trim().is_empty() {
+                driver_notes = "Driver provided empty notes after reset review; rely on fresh git status/diff and carried outputs below plus original goal.".to_string();
+            }
+        }
         for f in &files {
             let out = backend.file(f).await;
             let _ = writeln!(
@@ -1111,7 +1206,7 @@ impl Agent for LlmAgent {
 
         let (driver_messages, original_goal, phase_for_status, directive_for_status) =
             if !nav_dec.reset_next_goal.trim().is_empty() {
-                let (prev_hist, next_goal_txt, nav_sum) = {
+                let (prev_hist, next_goal_txt, nav_sum, orig_goal) = {
                     let inner = self
                         .inner
                         .lock()
@@ -1120,10 +1215,11 @@ impl Agent for LlmAgent {
                         inner.history.clone(),
                         nav_dec.reset_next_goal.clone(),
                         nav_dec.directive.clone(),
+                        inner.original_goal.clone(),
                     )
                 };
                 let reset_hist = self
-                    .prepare_driver_reset(&prev_hist, &next_goal_txt, &nav_sum, state)
+                    .prepare_driver_reset(&prev_hist, &next_goal_txt, &nav_sum, &orig_goal, state)
                     .await;
                 let mut inner = self
                     .inner
@@ -1179,7 +1275,7 @@ impl Agent for LlmAgent {
 
         let mut messages = driver_messages;
         let out = self
-            .call_llm(&self.model, &messages, tools_schema(), self.max_tokens, false)
+            .call_llm(&self.model, &messages, tools_schema(), self.max_tokens, None)
             .await?;
         let assistant_hist = assistant_history_text(&out);
         let mut last_prose_for_nav = out.text.clone();
@@ -1215,7 +1311,7 @@ impl Agent for LlmAgent {
             messages.push(LlmMessage::user(complaint));
 
             let re_out = self
-                .call_llm(&self.model, &messages, tools_schema(), self.max_tokens, false)
+                .call_llm(&self.model, &messages, tools_schema(), self.max_tokens, None)
                 .await?;
             let re_hist = assistant_history_text(&re_out);
             let re_resp = response_from_tools(re_out);
@@ -1318,6 +1414,46 @@ impl Agent for LlmAgent {
 mod tests {
     use super::*;
     use crate::types::{BlockMode, ParsedBlock};
+
+    #[test]
+    fn test_assistant_history_text_keeps_tool_calls_alongside_prose() {
+        let long_search = "x".repeat(600);
+        let out = LlmCallOutput {
+            text: "Applying fix to llm.rs".to_string(),
+            reasoning: String::new(),
+            tool_calls: vec![json!({
+                "name": "edit",
+                "input": {"path": "work/src/agent/llm.rs", "search": long_search, "replace": "y"}
+            })],
+        };
+        let hist = assistant_history_text(&out);
+        assert!(hist.contains("Applying fix to llm.rs"));
+        assert!(hist.contains("you made these calls yourself"));
+        assert!(hist.contains("- edit "));
+        assert!(hist.contains(&long_search), "long edit search text must not be truncated to 200 chars");
+
+        let empty = LlmCallOutput { text: "  ".into(), reasoning: String::new(), tool_calls: Vec::new() };
+        assert_eq!(assistant_history_text(&empty), "(no output)");
+    }
+
+    #[test]
+    fn test_parse_prepare_handoff_input_and_empty_check() {
+        let input = json!({
+            "files": [" work/src/agent/llm.rs ", "", 42],
+            "commands": ["cd work && git status --short"],
+            "notes": "T1 done; tests 116 pass"
+        });
+        let (files, commands, notes) = parse_prepare_handoff_input(&input);
+        assert_eq!(files, vec!["work/src/agent/llm.rs".to_string()]);
+        assert_eq!(commands.len(), 1);
+        assert!(!handoff_carry_is_empty(&files, &commands));
+
+        let empty_input = json!({"files": [], "commands": [], "notes": "some prose"});
+        let (f2, c2, _n2) = parse_prepare_handoff_input(&empty_input);
+        // Notes alone without fresh files/commands still count as an empty carry:
+        assert!(handoff_carry_is_empty(&f2, &c2));
+        assert!(handoff_carry_is_empty(&[], &[]));
+    }
 
     #[test]
     fn test_format_navigator_question_with_and_without_options() {
