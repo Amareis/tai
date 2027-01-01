@@ -27,40 +27,59 @@ impl LocalBackend {
 impl Backend for LocalBackend {
     async fn run(&self, title: &str, command: &str) -> CmdOutput {
         debug!("run: executing '{title}': {command}");
-        let full_script = format!("set -e -o pipefail;\n{command}");
+        let full_script = format!("set -e -o pipefail;\n{{\n{command}\n}} 2>&1\n");
         let cwd = self.cwd.clone();
+        let timeout_secs: u64 = std::env::var("TAI_CMD_TIMEOUT_SEC")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(240);
 
-        let result = tokio::task::spawn_blocking(move || {
-            match duct::cmd!("bash", "-c", &full_script)
-                .dir(&cwd)
-                .stderr_to_stdout()
-                .stdout_capture()
-                .unchecked()
-                .run()
-            {
-                Ok(output) => {
-                    let exit_code = output.status.code().unwrap_or(1);
-                    let stdout = String::from_utf8_lossy(&output.stdout).to_string();
-                    CmdOutput { exit_code, stdout }
-                }
-                Err(e) => CmdOutput {
+        // kill_on_drop гарантирует убийство процесса при срабатывании tokio::time::timeout.
+        let child = tokio::process::Command::new("bash")
+            .arg("-c")
+            .arg(&full_script)
+            .current_dir(&cwd)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .spawn();
+
+        let child = match child {
+            Ok(c) => c,
+            Err(e) => {
+                return CmdOutput {
                     exit_code: 1,
                     stdout: format!("EXECUTION ERROR: {e}"),
-                },
+                };
             }
-        })
+        };
+
+        let out_res = tokio::time::timeout(
+            std::time::Duration::from_secs(timeout_secs),
+            child.wait_with_output(),
+        )
         .await;
 
-        match result {
-            Ok(output) => {
-                debug!("run: '{title}' done, exit={}", output.exit_code);
-                output
+        match out_res {
+            Ok(Ok(output)) => {
+                let exit_code = output.status.code().unwrap_or(1);
+                let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+                let out = CmdOutput { exit_code, stdout };
+                debug!("run: '{title}' done, exit={}", out.exit_code);
+                out
             }
-            Err(e) => {
-                warn!("run: '{title}' task error: {e}");
+            Ok(Err(e)) => CmdOutput {
+                exit_code: 1,
+                stdout: format!("EXECUTION ERROR: {e}"),
+            },
+            Err(_) => {
+                warn!("run: '{title}' timed out after {timeout_secs}s");
                 CmdOutput {
-                    exit_code: 1,
-                    stdout: format!("TASK ERROR: {e}"),
+                    exit_code: 124,
+                    stdout: format!(
+                        "COMMAND TIMED OUT after {timeout_secs}s and was killed. Split work into smaller commands or run checks with explicit non-interactive flags and internal timeouts."
+                    ),
                 }
             }
         }

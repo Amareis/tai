@@ -27,7 +27,7 @@ Rules:
 2. Project workspace is symlinked at `work/` relative to your shell cwd. Use paths like `work/src/main.rs` for `file`, `write`, `edit` and `cd work && ...` for shell commands.
 3. Parallelize independent work: issue multiple `exec` calls in the same response for independent checks (e.g. tests and linters).
 4. You do NOT need to manage or `close` windows to save context — the navigator manages context and phase folding. `close` is optional cleanup only.
-5. A phase navigator periodically sends you directives formatted as `[Navigator | phase: ...]`. Follow its phase guidance (explore -> implement -> verify), while owning technical execution details.
+5. A phase navigator watches your work and may send directives formatted as `[Navigator | phase: ...]` or `[Navigator review — finish not approved | phase: ...]`. When no message arrives, simply continue your current plan. Follow its phase guidance (explore -> implement -> verify) and do not call `task_complete` again until review blockers are resolved.
 6. Before calling `edit` on a path, view it first with `file` (or have written it recently) and pass exact `search` text appearing once. For multi-file or large changes `write` or shell scripts are also fine.
 7. Call `task_complete` ONLY as a standalone response after verification results have been seen (never together with other commands or edits). Never mark complete with unverified claims or leftover test artifacts in the project.";
 
@@ -46,7 +46,9 @@ When a phase or meaningful episode is complete and its raw tool logs are no long
 
 You have PERSISTENT STATE: your history of past observations, your own earlier directives and your running `state_note` are preserved between calls. Do not re-analyze from scratch or flip strategy without cause — build on what is already established. Track which task requirements are already verified and which remain open. Use `state_note` to update your running strategic memory (confirmed facts, verified criteria, open risks) concisely.
 
-Always respond by calling the `navigate` tool exactly once. Keep `directive` concrete and concise (2-6 sentences).";
+How to respond each turn — choose exactly ONE tool:
+- `continue_work`: driver is on track and needs no steering. Send NOTHING to the driver's context (no directive message) — it simply receives its fresh tool results and continues naturally. You may still pass `fold_summary` (to fold a completed span) and `state_note` (to update your memory). Prefer `continue_work` by default when course is right — do not repeat yourself needlessly. If asked to review a finish request, use `continue_work` with `finish_approved: true` to approve finishing.
+- `direct`: use when changing phase, correcting a deviation, or when driver tries to finish unverified. Provide `phase` and concrete `directive` (2-6 sentences) — this message WILL be appended to driver context. For finish review rejection set `finish_approved: false` and put exact remaining checks in `directive`.";
 
 struct LlmCallOutput {
     text: String,
@@ -178,17 +180,38 @@ fn tools_schema() -> Vec<ToolUnion> {
 }
 
 fn navigate_tool_schema() -> Vec<ToolUnion> {
-    vec![tool_def(
-        "navigate",
-        "Provide phase directive and optional CLM fold summary to the driver.",
-        json!({
-            "phase": {"type": "string", "enum": ["explore", "plan", "implement", "verify"]},
-            "directive": {"type": "string", "description": "Concrete instruction for the driver's next actions (2-6 sentences)."},
-            "fold_summary": {"type": "string", "description": "Optional structured fold result for the completed phase span (Summary, Evidence, Artifacts, Side effects, Open issues, Lessons). Omit when span should stay raw."},
-            "state_note": {"type": "string", "description": "Running strategic memory: confirmed facts, verified task criteria, open risks and rationale. Carried across turns."}
-        }),
-        &["phase", "directive"],
-    )]
+    vec![
+        tool_def(
+            "continue_work",
+            "Let driver continue without sending any navigator message to it. Optionally fold completed span or update state_note, and approve finish review.",
+            json!({
+                "fold_summary": {"type": "string", "description": "Optional structured fold result for completed span (Summary, Evidence, Artifacts, Side effects, Open issues, Lessons)."},
+                "state_note": {"type": "string", "description": "Running strategic memory update: confirmed facts, verified criteria, open risks."},
+                "finish_approved": {"type": "boolean", "description": "Only relevant when asked to review a finish request: true to approve completion."}
+            }),
+            &[],
+        ),
+        tool_def(
+            "direct",
+            "Send a steering directive to the driver (appended to its context). Use for phase change, correction, or finish rejection.",
+            json!({
+                "phase": {"type": "string", "enum": ["explore", "plan", "implement", "verify"]},
+                "directive": {"type": "string", "description": "Concrete instruction for the driver's next actions (2-6 sentences)."},
+                "fold_summary": {"type": "string", "description": "Optional structured fold result for completed span (Summary, Evidence, Artifacts, Side effects, Open issues, Lessons)."},
+                "state_note": {"type": "string", "description": "Running strategic memory update."},
+                "finish_approved": {"type": "boolean", "description": "Set false when rejecting a finish request."}
+            }),
+            &["phase", "directive"],
+        ),
+    ]
+}
+
+struct NavDecision {
+    intervened: bool,
+    phase: String,
+    directive: String,
+    fold_summary: String,
+    finish_approved: bool,
 }
 
 #[must_use]
@@ -426,7 +449,7 @@ impl LlmAgent {
 
     fn render_results_message(state: &State, windows: &[String]) -> String {
         if windows.is_empty() {
-            return "No command windows were executed in the previous turn. Use the provided tools to act.".to_string();
+            return "No new command outputs were produced in the previous turn. Use the provided tools to act.".to_string();
         }
         let mut body = String::from("Tool results from executed commands:\n");
         for w in windows {
@@ -448,7 +471,7 @@ impl LlmAgent {
         let est_tokens: usize = inner.history.iter().map(|m| m.text.len()).sum::<usize>() / 4;
         let span_msgs = inner.history.len().saturating_sub(inner.phase_start);
         format!(
-            "- Current phase in tracker: {}\n- Driver's latest reasoning/prose:\n{}\n- Driver's latest tool calls:\n{}\n- Latest tool results (previews):\n{}\n- Driver context stats: {} history messages (~{} tokens est.), unfolded phase span {} messages.\nCall `navigate` tool with next directive (and fold_summary / updated state_note if appropriate).",
+            "- Current phase in tracker: {}\n- Driver's latest reasoning/prose:\n{}\n- Driver's latest tool calls:\n{}\n- Latest tool results (previews):\n{}\n- Driver context stats: {} history messages (~{} tokens est.), unfolded phase span {} messages.\nCall `continue_work` (silent for driver) or `direct` (with steering directive) tool now.",
             inner.current_phase,
             truncate_chars(&inner.last_driver_prose, 1_800),
             truncate_chars(&inner.last_driver_actions, 2_000),
@@ -622,7 +645,8 @@ impl LlmAgent {
         original_goal: &str,
         current_phase: &str,
         tui: bool,
-    ) -> (String, String, String) {
+        finish_mode: bool,
+    ) -> NavDecision {
         let fallback_messages = vec![
             LlmMessage::system(NAVIGATOR_SYSTEM_PROMPT),
             LlmMessage::user(format!("# Original immutable task goal\n{original_goal}\n\n{obs}")),
@@ -637,6 +661,10 @@ impl LlmAgent {
                     LlmMessage::user(init_msg),
                 ];
                 ni.initialized = true;
+            } else if finish_mode {
+                ni.history.push(LlmMessage::user(format!(
+                    "## Finish review request from driver (decide finish_approved)\n{obs}"
+                )));
             } else {
                 let step_no = ni.steps + 1;
                 ni.history.push(LlmMessage::user(format!(
@@ -675,58 +703,92 @@ impl LlmAgent {
             )
             .await;
 
-        let (phase, directive, fold_summary, assistant_record, new_state_note) = match call_res {
+        let (dec, assistant_record, new_state_note) = match call_res {
             Ok(out) => {
-                let mut found: Option<(String, String, String, String)> = None;
+                let mut parsed: Option<(NavDecision, String, String)> = None;
                 for c in &out.tool_calls {
-                    if c.get("name").and_then(Value::as_str) == Some("navigate") {
-                        let input = c.get("input").cloned().unwrap_or(Value::Null);
-                        let mut ph = str_field(&input, "phase");
-                        if ph.is_empty() {
-                            ph = current_phase.to_string();
-                        }
-                        let mut dir = str_field(&input, "directive");
-                        if dir.trim().is_empty() {
-                            dir = "Continue progressing toward the original goal.".to_string();
-                        }
-                        let fs = str_field(&input, "fold_summary");
-                        let sn = str_field(&input, "state_note");
-                        found = Some((ph, dir, fs, sn));
-                        break;
+                    let name = c.get("name").and_then(Value::as_str).unwrap_or("");
+                    if name != "continue_work" && name != "direct" {
+                        continue;
                     }
-                }
-                if let Some((ph, dir, fs, sn)) = found {
+                    let input = c.get("input").cloned().unwrap_or(Value::Null);
+                    let intervened = name == "direct";
+                    let mut ph = str_field(&input, "phase");
+                    if ph.is_empty() {
+                        ph = current_phase.to_string();
+                    }
+                    let dir = str_field(&input, "directive");
+                    let fs = str_field(&input, "fold_summary");
+                    let sn = str_field(&input, "state_note");
+                    let fa = input.get("finish_approved").and_then(Value::as_bool).unwrap_or(false);
                     let record = serde_json::to_string(&json!({
+                        "tool": name,
                         "phase": ph,
                         "directive": dir,
                         "folded": !fs.trim().is_empty(),
-                        "state_note": sn,
+                        "finish_approved": fa,
                     }))
-                    .unwrap_or_else(|_| format!("phase={ph} directive={dir}"));
-                    if tui {
-                        println!("\n[NAVIGATOR {ph}] {dir}\n");
-                        if !fs.trim().is_empty() {
-                            println!("[NAVIGATOR FOLD {} bytes]\n", fs.len());
-                        }
-                    }
-                    (ph, dir, fs, record, sn)
+                    .unwrap_or_else(|_| format!("{name}: {dir}"));
+                    parsed = Some((
+                        NavDecision {
+                            intervened,
+                            phase: ph,
+                            directive: dir,
+                            fold_summary: fs,
+                            finish_approved: fa,
+                        },
+                        record,
+                        sn,
+                    ));
+                    break;
+                }
+                if let Some(t) = parsed {
+                    t
                 } else {
-                    let dir = if out.text.trim().is_empty() {
-                        "Continue progressing toward the original goal.".to_string()
+                    let fallback_dir = if out.text.trim().is_empty() {
+                        if finish_mode {
+                            "Run thorough verification of all task requirements before finishing.".to_string()
+                        } else {
+                            "Continue progressing toward the original goal.".to_string()
+                        }
                     } else {
                         truncate_chars(out.text.trim(), 1_500)
                     };
-                    let record = format!("[text response] {dir}");
-                    (current_phase.to_string(), dir, String::new(), record, String::new())
+                    let d = NavDecision {
+                        intervened: true,
+                        phase: current_phase.to_string(),
+                        directive: fallback_dir.clone(),
+                        fold_summary: String::new(),
+                        finish_approved: false,
+                    };
+                    let rec = format!("[text response] {fallback_dir}");
+                    (d, rec, String::new())
                 }
             }
             Err(e) => {
                 warn!("navigator call failed: {e}; using fallback directive");
-                let dir = "Navigator temporarily unavailable. Continue toward the original goal using normal explore -> implement -> verify discipline.".to_string();
-                let record = format!("[fallback] {dir}");
-                (current_phase.to_string(), dir, String::new(), record, String::new())
+                let d = NavDecision {
+                    intervened: !finish_mode,
+                    phase: current_phase.to_string(),
+                    directive: "Navigator temporarily unavailable. Continue toward the original goal using explore -> implement -> verify discipline.".to_string(),
+                    fold_summary: String::new(),
+                    finish_approved: false,
+                };
+                let rec = format!("[fallback] {}", d.directive);
+                (d, rec, String::new())
             }
         };
+
+        if tui {
+            if dec.intervened {
+                println!("\n[NAVIGATOR direct:{}] {}\n", dec.phase, dec.directive);
+            } else {
+                println!("\n[NAVIGATOR continue_work]\n");
+            }
+            if !dec.fold_summary.trim().is_empty() {
+                println!("[NAVIGATOR FOLD {} bytes]\n", dec.fold_summary.len());
+            }
+        }
 
         if let Ok(mut ni) = self.nav_inner.lock() {
             if !new_state_note.trim().is_empty() {
@@ -735,7 +797,7 @@ impl LlmAgent {
             ni.history.push(LlmMessage::assistant(assistant_record));
         }
 
-        (phase, directive, fold_summary)
+        dec
     }
 }
 
@@ -794,8 +856,8 @@ impl Agent for LlmAgent {
             (nav_prompt, inner.current_phase.clone(), inner.original_goal.clone())
         };
 
-        let (phase, directive, fold_summary) = self
-            .run_navigator(nav_prompt, &original_goal_for_nav, &current_phase_for_nav, self.tui)
+        let nav_dec = self
+            .run_navigator(nav_prompt, &original_goal_for_nav, &current_phase_for_nav, self.tui, false)
             .await;
 
         let (driver_messages, original_goal, phase_for_status, directive_for_status) = {
@@ -804,19 +866,24 @@ impl Agent for LlmAgent {
                 .lock()
                 .map_err(|_| AgentError::Llm("driver state lock poisoned".into()))?;
             let old_start = inner.phase_start;
-            let new_start = apply_fold(&mut inner.history, old_start, &fold_summary);
+            let new_start = apply_fold(&mut inner.history, old_start, &nav_dec.fold_summary);
             inner.phase_start = new_start;
-            inner.current_phase = phase;
-            inner.last_directive = directive.clone();
-            let cur_phase = inner.current_phase.clone();
-            inner.history.push(LlmMessage::user(format!(
-                "[Navigator | phase: {cur_phase}]\n{directive}"
-            )));
+            if !nav_dec.phase.is_empty() {
+                inner.current_phase = nav_dec.phase.clone();
+            }
+            if nav_dec.intervened {
+                inner.last_directive = nav_dec.directive.clone();
+                let cur_phase = inner.current_phase.clone();
+                let msg = nav_dec.directive.clone();
+                inner.history.push(LlmMessage::user(format!(
+                    "[Navigator | phase: {cur_phase}]\n{msg}"
+                )));
+            }
             (
                 inner.history.clone(),
                 inner.original_goal.clone(),
                 inner.current_phase.clone(),
-                directive.clone(),
+                inner.last_directive.clone(),
             )
         };
 
@@ -899,13 +966,45 @@ impl Agent for LlmAgent {
             resp.edit_parse_errors.clear();
         }
 
+        let mut rejected_finish_task: Option<String> = None;
+        if resp.complete {
+            let finish_summary = resp.task.clone();
+            let preview = truncate_chars(&Self::render_results_message(state, &state.segments.iter().map(|s| s.window.clone()).collect::<Vec<_>>()), 5_000);
+            let finish_obs = format!(
+                "Driver requested task_complete with summary:\n{}\n\nRecent window outputs (previews):\n{}\nDecide: if every task requirement is genuinely verified by seen outputs and workspace is clean of stray artifacts, call continue_work with finish_approved=true. Otherwise call direct (or continue_work with finish_approved=false and specify exact blockers) to tell driver what to check/fix first.",
+                truncate_chars(&finish_summary, 2_500),
+                preview
+            );
+            let review = self
+                .run_navigator(finish_obs, &original_goal_for_nav, "verify", self.tui, true)
+                .await;
+            if review.finish_approved {
+                info!("llm step: task_complete approved by navigator review");
+            } else {
+                info!("llm step: task_complete REJECTED by navigator review");
+                resp.complete = false;
+                let reason = if review.directive.trim().is_empty() {
+                    "Run full verification of every requirement and clean artifacts before calling task_complete again.".to_string()
+                } else {
+                    review.directive.clone()
+                };
+                if let Ok(mut inner) = self.inner.lock() {
+                    let cur = inner.current_phase.clone();
+                    inner.history.push(LlmMessage::user(format!(
+                        "[Navigator review — finish not approved | phase: {cur}]\n{reason}"
+                    )));
+                }
+                rejected_finish_task = Some(format!("Phase: verify\nDirective: {reason}\nOriginal goal: {original_goal}"));
+            }
+        }
+
         let pending_windows: Vec<String> =
             resp.segments.iter().map(|s| s.window.clone()).collect();
 
         if !resp.complete {
-            resp.task = format!(
+            resp.task = rejected_finish_task.unwrap_or_else(|| format!(
                 "Phase: {phase_for_status}\nDirective: {directive_for_status}\nOriginal goal: {original_goal}"
-            );
+            ));
         } else if resp.task.trim().is_empty() {
             resp.task = format!("Completed original goal: {original_goal}");
         }
