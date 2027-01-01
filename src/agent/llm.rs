@@ -3,13 +3,186 @@ use crate::response::{edit_command, parse_response};
 use crate::state::State;
 use crate::types::{BlockMode, ParsedBlock};
 use anthropic::types::messages::{
-    ContentBlockDelta, MessageCreateParams, MessageParam, MessageStreamEvent,
+    ContentBlockDelta, ContentBlockStartEventContentBlock, MessageCreateParams, MessageParam,
+    MessageStreamEvent, Tool, ToolInputSchema, ToolUnion,
 };
 use anthropic::{Client, ClientBuilder};
 use async_trait::async_trait;
 use futures_util::stream::StreamExt;
+use serde_json::{Value, json};
+use std::collections::HashMap;
 use std::fmt::Write;
 use tracing::{error, info, warn};
+
+const TOOL_SYSTEM_NOTE: &str = "\
+## Tool calling mode (mandatory)
+Use the provided tools (`exec`, `watch`, `file`, `close`, `ask`, `write`, `edit`, `task_complete`) to act.
+Do NOT write markdown code blocks or heredocs — call the tools directly. You may write brief prose explaining your actions.
+Project files are under `work/` (symlink to the project root): use paths like `work/src/main.rs` for `file`, `write`, `edit` and `cd work && ...` for shell commands.
+Before calling `edit` on a path, make sure you have viewed it with `file` (or just wrote it) in an earlier tick and pass exact `search` text that appears once.
+Only call `task_complete` when the task is fully done and verified by results seen in previous ticks.";
+
+struct LlmCallOutput {
+    text: String,
+    reasoning: String,
+    tool_calls: Vec<Value>,
+}
+
+struct PendingTool {
+    name: String,
+    json_buf: String,
+    initial: Value,
+}
+
+fn tool_def(name: &str, description: &str, properties: Value, required: &[&str]) -> ToolUnion {
+    let schema = ToolInputSchema::new()
+        .properties(properties)
+        .required(required.iter().map(|s| (*s).to_string()).collect::<Vec<_>>());
+    ToolUnion::Custom(Tool::new(name, schema).description(description))
+}
+
+fn tools_schema() -> Vec<ToolUnion> {
+    vec![
+        tool_def(
+            "exec",
+            "Run a shell command ONCE in the session workspace; its output is cached and shown next tick. Title identifies the window.",
+            json!({"title": {"type": "string"}, "command": {"type": "string", "description": "Shell command, e.g. cd work && cargo test"}}),
+            &["title", "command"],
+        ),
+        tool_def(
+            "watch",
+            "Run a shell command every tick in window `title` (use for live status or repeated checks).",
+            json!({"title": {"type": "string"}, "command": {"type": "string"}}),
+            &["title", "command"],
+        ),
+        tool_def(
+            "file",
+            "Open a file window: show file content with line numbers every tick (path like work/src/main.rs). Required before `edit`.",
+            json!({"path": {"type": "string"}}),
+            &["path"],
+        ),
+        tool_def(
+            "close",
+            "Close a window by title to remove it from context.",
+            json!({"title": {"type": "string"}}),
+            &["title"],
+        ),
+        tool_def(
+            "ask",
+            "Ask the user a question and receive the answer on the next tick.",
+            json!({"title": {"type": "string"}, "question": {"type": "string"}}),
+            &["title", "question"],
+        ),
+        tool_def(
+            "write",
+            "Overwrite (or create) a file at `path` with the exact `content`. Path like work/hello.txt.",
+            json!({"path": {"type": "string"}, "content": {"type": "string"}}),
+            &["path", "content"],
+        ),
+        tool_def(
+            "edit",
+            "Replace exact `search` text with `replace` in file `path`. `search` must appear exactly once in the file view. To delete lines set `replace` to empty string.",
+            json!({"path": {"type": "string"}, "search": {"type": "string"}, "replace": {"type": "string"}}),
+            &["path", "search", "replace"],
+        ),
+        tool_def(
+            "task_complete",
+            "Finish the session immediately with a final result summary. Call ONLY when the task is fully completed and verified.",
+            json!({"summary": {"type": "string"}}),
+            &["summary"],
+        ),
+    ]
+}
+
+fn str_field(input: &Value, key: &str) -> String {
+    input
+        .get(key)
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string()
+}
+
+fn assistant_history_text(out: &LlmCallOutput) -> String {
+    if !out.text.trim().is_empty() {
+        return out.text.trim().to_string();
+    }
+    let calls: Vec<String> = out
+        .tool_calls
+        .iter()
+        .filter_map(|c| {
+            c.get("name")
+                .and_then(Value::as_str)
+                .map(|n| format!("{n}({})", c.get("input").map_or_else(|| "{}".into(), ToString::to_string)))
+        })
+        .collect();
+    if calls.is_empty() {
+        "(no output)".to_string()
+    } else {
+        format!("[Tool calls] {}", calls.join("; "))
+    }
+}
+
+fn response_from_tools(out: LlmCallOutput) -> AgentResponse {
+    let mut resp = if out.tool_calls.is_empty() {
+        parse_response(&out.text)
+    } else {
+        AgentResponse::default()
+    };
+    resp.reasoning = out.reasoning;
+
+    let mut tool_segments: Vec<ParsedBlock> = Vec::new();
+    for call in &out.tool_calls {
+        let name = call.get("name").and_then(Value::as_str).unwrap_or("");
+        let input = call.get("input").cloned().unwrap_or(Value::Null);
+        let (window, mode, content) = match name {
+            "exec" => (str_field(&input, "title"), BlockMode::Exec, str_field(&input, "command")),
+            "watch" => (str_field(&input, "title"), BlockMode::Watch, str_field(&input, "command")),
+            "file" => (str_field(&input, "path"), BlockMode::File, String::new()),
+            "close" => (str_field(&input, "title"), BlockMode::Close, String::new()),
+            "ask" => (str_field(&input, "title"), BlockMode::Ask, str_field(&input, "question")),
+            "write" => (str_field(&input, "path"), BlockMode::Write, str_field(&input, "content")),
+            "edit" => {
+                let cmd = edit_command::EditCommand {
+                    search: str_field(&input, "search"),
+                    replace: str_field(&input, "replace"),
+                };
+                (str_field(&input, "path"), BlockMode::Edit(Some(cmd)), String::new())
+            }
+            "task_complete" => {
+                resp.complete = true;
+                resp.task = str_field(&input, "summary");
+                continue;
+            }
+            _ => continue,
+        };
+        if window.trim().is_empty() {
+            continue;
+        }
+        tool_segments.push(ParsedBlock {
+            window,
+            mode,
+            content,
+            prose: None,
+            dashboard: false,
+        });
+    }
+
+    if !tool_segments.is_empty() {
+        let prose = if out.text.trim().is_empty() {
+            None
+        } else {
+            Some(out.text.trim().to_string())
+        };
+        if let Some(first) = tool_segments.first_mut() {
+            first.prose = prose;
+        }
+        resp.segments = tool_segments;
+        resp.heredoc_violations.clear();
+        resp.edit_parse_errors.clear();
+    }
+
+    resp
+}
 
 pub struct LlmAgent {
     model: String,
@@ -105,17 +278,18 @@ impl Agent for LlmAgent {
     #[allow(clippy::too_many_lines)]
     async fn step(&self, state: &State) -> Result<AgentResponse, AgentError> {
         let messages = state_to_messages(state);
-        let (text, reasoning) = self.call_llm(&messages).await?;
+        let out = self.call_llm(&messages, true).await?;
+        let assistant_hist = assistant_history_text(&out);
 
-        let mut resp = parse_response(&text).with_reasoning(&reasoning);
-
+        let mut resp = response_from_tools(out);
         info!(
-            "llm step: parsed {} segments, task {} bytes",
+            "llm step: parsed {} segments (tool bridge), complete={}, task {} bytes",
             resp.segments.len(),
+            resp.complete,
             resp.task.len()
         );
         let mut re_messages = messages;
-        re_messages.push(LlmMessage::assistant(text.as_str()));
+        re_messages.push(LlmMessage::assistant(assistant_hist));
 
         for attempt in 1..=MAX_RETRIES {
             let edit_violations = check_edit_violations(&resp.segments, &state.outputs);
@@ -149,11 +323,12 @@ impl Agent for LlmAgent {
                 complaint.push_str(&all.join(", "));
                 complaint.push_str(". ");
             }
-            complaint.push_str("You may also include action blocks if needed.");
+            complaint.push_str("Call `edit` or `write` tools again with corrected parameters. Fix the violating edits.");
             re_messages.push(LlmMessage::user(complaint.as_str()));
 
-            let (re_text, re_reasoning) = self.call_llm(&re_messages).await?;
-            let re_resp = parse_response(&re_text).with_reasoning(&re_reasoning);
+            let re_out = self.call_llm(&re_messages, true).await?;
+            let re_hist = assistant_history_text(&re_out);
+            let re_resp = response_from_tools(re_out);
 
             info!(
                 "llm step: re-prompt attempt {}/{}, parsed {} segments",
@@ -196,7 +371,7 @@ impl Agent for LlmAgent {
             resp.heredoc_violations = re_resp.heredoc_violations;
             resp.edit_parse_errors = re_resp.edit_parse_errors;
 
-            re_messages.push(LlmMessage::assistant(re_text.as_str()));
+            re_messages.push(LlmMessage::assistant(re_hist));
         }
 
         // Final validation after all retries
@@ -216,13 +391,13 @@ impl Agent for LlmAgent {
         if !resp.complete {
             info!("llm step: generating task summary...");
             let task_messages = build_task_messages(state, &resp);
-            match self.call_llm(&task_messages).await {
-                Ok((task_text, _)) => {
+            match self.call_llm(&task_messages, false).await {
+                Ok(task_out) => {
                     info!(
                         "llm step: task summary generated ({} bytes)",
-                        task_text.len()
+                        task_out.text.len()
                     );
-                    resp.task = task_text.trim().to_string();
+                    resp.task = task_out.text.trim().to_string();
                 }
                 Err(e) => {
                     warn!("failed to generate task summary: {e}");
@@ -238,17 +413,21 @@ impl LlmAgent {
     async fn call_llm(
         &self,
         messages: &[LlmMessage],
-    ) -> Result<(String, String), AgentError> {
-        info!("llm: building request for model '{}'", self.model);
+        use_tools: bool,
+    ) -> Result<LlmCallOutput, AgentError> {
+        info!("llm: building request for model '{}' (tools={})", self.model, use_tools);
 
-        let mut systems: Vec<&str> = Vec::new();
+        let mut systems: Vec<String> = Vec::new();
         let mut turn_messages: Vec<MessageParam> = Vec::new();
         for m in messages {
             match m.role {
-                LlmRole::System => systems.push(&m.text),
+                LlmRole::System => systems.push(m.text.clone()),
                 LlmRole::User => turn_messages.push(MessageParam::user(m.text.clone())),
                 LlmRole::Assistant => turn_messages.push(MessageParam::assistant(m.text.clone())),
             }
+        }
+        if use_tools {
+            systems.push(TOOL_SYSTEM_NOTE.to_string());
         }
 
         let mut params = MessageCreateParams::new(
@@ -258,6 +437,9 @@ impl LlmAgent {
         );
         if !systems.is_empty() {
             params = params.system(systems.join("\n\n"));
+        }
+        if use_tools {
+            params = params.tools(tools_schema());
         }
 
         info!("llm: creating stream...");
@@ -272,9 +454,27 @@ impl LlmAgent {
         let mut text = String::new();
         let mut reasoning = String::new();
         let mut thinks = false;
+        let mut pending: HashMap<i64, PendingTool> = HashMap::new();
+        let mut tool_calls: Vec<Value> = Vec::new();
 
         while let Some(result) = stream.next().await {
             match result {
+                Ok(MessageStreamEvent::ContentBlockStart(ev)) => {
+                    if let ContentBlockStartEventContentBlock::ToolUse(tu) = ev.content_block {
+                        info!("llm: tool_use start '{}'", tu.name);
+                        if self.tui {
+                            println!("\n[tool: {}]", tu.name);
+                        }
+                        pending.insert(
+                            ev.index,
+                            PendingTool {
+                                name: tu.name,
+                                json_buf: String::new(),
+                                initial: tu.input,
+                            },
+                        );
+                    }
+                }
                 Ok(MessageStreamEvent::ContentBlockDelta(ev)) => match ev.delta {
                     ContentBlockDelta::Thinking(t) if !t.thinking.is_empty() => {
                         if !thinks {
@@ -300,8 +500,30 @@ impl LlmAgent {
                         }
                         text.push_str(&t.text);
                     }
+                    ContentBlockDelta::InputJson(d) => {
+                        if let Some(pt) = pending.get_mut(&ev.index) {
+                            pt.json_buf.push_str(&d.partial_json);
+                        }
+                    }
                     _ => {}
                 },
+                Ok(MessageStreamEvent::ContentBlockStop(ev)) => {
+                    if let Some(pt) = pending.remove(&ev.index) {
+                        let input = if pt.json_buf.trim().is_empty() {
+                            if pt.initial.is_null() {
+                                json!({})
+                            } else {
+                                pt.initial
+                            }
+                        } else {
+                            serde_json::from_str::<Value>(&pt.json_buf).unwrap_or_else(|e| {
+                                warn!("llm: failed to parse tool input JSON: {e}");
+                                json!({})
+                            })
+                        };
+                        tool_calls.push(json!({"name": pt.name, "input": input}));
+                    }
+                }
                 Ok(_) => {}
                 Err(e) => {
                     warn!("llm: stream error: {e:#?}");
@@ -314,12 +536,17 @@ impl LlmAgent {
         }
 
         info!(
-            "llm: stream complete, text {} bytes, reasoning {} bytes",
+            "llm: stream complete, text {} bytes, reasoning {} bytes, tool_calls {}",
             text.len(),
-            reasoning.len()
+            reasoning.len(),
+            tool_calls.len()
         );
 
-        Ok((text, reasoning))
+        Ok(LlmCallOutput {
+            text,
+            reasoning,
+            tool_calls,
+        })
     }
 }
 
@@ -585,5 +812,30 @@ mod tests {
         let violations = check_edit_violations(&segments, &outputs);
         assert_eq!(violations.len(), 1);
         assert!(violations[0].contains("wrong line"));
+    }
+
+    #[test]
+    fn test_response_from_tools_maps_modes_and_complete() {
+        let out = LlmCallOutput {
+            text: "Running checks".into(),
+            reasoning: "thinking".into(),
+            tool_calls: vec![
+                json!({"name": "exec", "input": {"title": "test", "command": "cd work && cargo test"}}),
+                json!({"name": "edit", "input": {"path": "work/a.rs", "search": "foo", "replace": "bar"}}),
+                json!({"name": "task_complete", "input": {"summary": "done all"}}),
+            ],
+        };
+        let resp = response_from_tools(out);
+        assert_eq!(resp.segments.len(), 2);
+        assert!(matches!(resp.segments[0].mode, BlockMode::Exec));
+        assert_eq!(resp.segments[0].content, "cd work && cargo test");
+        assert_eq!(resp.segments[0].prose.as_deref(), Some("Running checks"));
+        assert_eq!(resp.segments[1].mode, BlockMode::Edit(Some(edit_command::EditCommand {
+            search: "foo".into(),
+            replace: "bar".into(),
+        })));
+        assert!(resp.complete);
+        assert_eq!(resp.task, "done all");
+        assert!(resp.heredoc_violations.is_empty());
     }
 }

@@ -98,6 +98,10 @@ What should I do next?
 
 Парсер (`src/response/mod.rs`) понимает heredoc-и внутри блоков — `<<'TAIDELIM'` защищает содержимое от ложных срабатываний на ` ``` `. `Write` и `Edit` блоки обязаны использовать heredoc. Есть `dashboard`-модификатор (например, `watch.dashboard:tree`).
 
+### Tool bridge (`src/agent/llm.rs`)
+
+При вызове драйвера `LlmAgent` передаёт модели нативные Anthropic-инструменты (`exec`, `watch`, `file`, `close`, `ask`, `write`, `edit`, `task_complete`) и превращает их `tool_use`-вызовы напрямую в `ParsedBlock`/`AgentResponse` (минуя heredoc для `write`/`edit`), потому что Kimi K3.x на coding-эндпоинте обрезает текстовый ответ на спец-токене нативного tool call, если `tools` не объявлены. Навигатор (`use_tools=false`) ходит обычным текстовым вызовом.
+
 ## Структура проекта
 
 ```
@@ -107,7 +111,7 @@ src/
 ├── types.rs             # BlockMode, ParsedBlock
 ├── agent/
 │   ├── mod.rs           # Agent trait, AgentResponse, NopAgent, MockAgent, TestStep
-│   ├── llm.rs           # LlmAgent — anthropic SDK streaming + retry с валидацией
+│   ├── llm.rs           # LlmAgent — anthropic SDK streaming + tool bridge + retry с валидацией
 │   └── test_agent.rs    # TestAgent — пошаговая проверка для E2E тестов
 ├── backend/
 │   ├── mod.rs           # Backend trait, CmdOutput
