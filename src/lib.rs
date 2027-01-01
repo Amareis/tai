@@ -68,7 +68,7 @@ pub async fn run_server(
     }
 
     let model = env::var("OPENAI_MODEL")?;
-    let mut agent = Box::new(LlmAgent::new(model));
+    let mut agent = Box::new(LlmAgent::new(model)?);
     agent.tui = tui;
     let mut server = create_server(session, agent)?;
     server.debug = debug;

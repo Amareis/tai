@@ -36,7 +36,7 @@ CLI (`src/main.rs`) через clap парсит аргументы и вызы�
    - `Watch` — выполняется каждый тик (просмотр файлов, статусы)
    - `Task` — обрабатывается на этапе парсинга: устанавливает `state.task` и флаг `complete`
 3. **`build state`** — `State` собирает: системный промпт + инструкции + сегменты (`Vec<ParsedBlock>`) + outputs (`HashMap<String, CmdOutput>`) + `tick_n` + `task` + `is_completed`
-4. **`agent.step(&state)`** — вызов LLM (streaming через `async-openai`)
+4. **`agent.step(&state)`** — вызов LLM (Anthropic Messages API, streaming через официальный крейт `anthropic`)
 5. **Persistence** — `SessionDir` сохраняет `index.md`, `tick`, `responses/{tick}.toml`, `out/{window}.out`, `steps/{tick}.md`
 
 **Выход:** когда `response.complete == true` (или `state.is_completed`), или достигнут `max_ticks`, или включён `debug`, или получен Ctrl-C.
@@ -107,7 +107,7 @@ src/
 ├── types.rs             # BlockMode, ParsedBlock
 ├── agent/
 │   ├── mod.rs           # Agent trait, AgentResponse, NopAgent, MockAgent, TestStep
-│   ├── llm.rs           # LlmAgent — async-openai streaming + retry с валидацией
+│   ├── llm.rs           # LlmAgent — anthropic SDK streaming + retry с валидацией
 │   └── test_agent.rs    # TestAgent — пошаговая проверка для E2E тестов
 ├── backend/
 │   ├── mod.rs           # Backend trait, CmdOutput
@@ -151,7 +151,9 @@ src/
 
 ## Зависимости
 
-Основные: `tokio`, `async-openai` (streaming + BYOT), `duct` (shell), `clap` (CLI), `tracing` + `tracing-subscriber`, `serde` + `serde_json`, `toml`, `uuid`, `async-trait`, `futures-util`, `thiserror`, `dotenv`.
+Основные: `tokio`, `anthropic` (официальный SDK, Messages API + streaming), `duct` (shell), `clap` (CLI), `tracing` + `tracing-subscriber`, `serde` + `serde_json`, `toml`, `uuid`, `async-trait`, `futures-util`, `thiserror`, `dotenv`.
+
+Конфигурация LLM через `.env`: `ANTHROPIC_API_KEY`, `ANTHROPIC_BASE_URL` (например, `https://api.kimi.com/coding`), `OPENAI_MODEL` (имя модели), опционально `TAI_MAX_TOKENS` (дефолт 16384).
 
 Clippy: pedantic, panic/indexing/unwrap/expect — deny. Конфиг в `Cargo.toml` (`[lints.clippy]`) и `clippy.toml` (разрешения для тестов). Просто `cargo clippy`, без флагов.
 

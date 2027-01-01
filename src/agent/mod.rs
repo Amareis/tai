@@ -1,7 +1,6 @@
 use std::any::Any;
 use async_trait::async_trait;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use async_openai::error::OpenAIError;
 use serde::{Deserialize, Serialize};
 use crate::state::State;
 use crate::types::{BlockMode, ParsedBlock};
@@ -94,7 +93,7 @@ pub enum AgentError {
     #[error("timeout")]
     Timeout,
     #[error("LLM error: {0}")]
-    Llm(#[from] OpenAIError),
+    Llm(String),
     #[error("response validation failed after retries: {0:?}")]
     InvalidResponse(Vec<String>),
 }

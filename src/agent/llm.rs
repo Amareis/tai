@@ -2,24 +2,47 @@ use super::{Agent, AgentError, AgentResponse};
 use crate::response::{edit_command, parse_response};
 use crate::state::State;
 use crate::types::{BlockMode, ParsedBlock};
-use async_openai::error::OpenAIError;
-use async_openai::types::chat::{
-    ChatCompletionRequestAssistantMessage, ChatCompletionRequestMessage,
-    ChatCompletionRequestSystemMessage, ChatCompletionRequestUserMessage,
+use anthropic::types::messages::{
+    ContentBlockDelta, MessageCreateParams, MessageParam, MessageStreamEvent,
 };
-use async_openai::{Client, config::OpenAIConfig, types::chat::CreateChatCompletionRequestArgs};
+use anthropic::{Client, ClientBuilder};
 use async_trait::async_trait;
-use futures_util::Stream;
 use futures_util::stream::StreamExt;
-use serde_json::Value;
 use std::fmt::Write;
-use std::pin::Pin;
 use tracing::{error, info, warn};
 
 pub struct LlmAgent {
     model: String,
-    client: Client<OpenAIConfig>,
+    client: Client,
+    max_tokens: i64,
     pub tui: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LlmRole {
+    System,
+    User,
+    Assistant,
+}
+
+#[derive(Clone)]
+struct LlmMessage {
+    role: LlmRole,
+    text: String,
+}
+
+impl LlmMessage {
+    fn system(text: impl Into<String>) -> Self {
+        Self { role: LlmRole::System, text: text.into() }
+    }
+
+    fn user(text: impl Into<String>) -> Self {
+        Self { role: LlmRole::User, text: text.into() }
+    }
+
+    fn assistant(text: impl Into<String>) -> Self {
+        Self { role: LlmRole::Assistant, text: text.into() }
+    }
 }
 
 fn check_edit_violations(
@@ -51,21 +74,29 @@ fn check_edit_violations(
 }
 
 impl LlmAgent {
-    #[must_use]
-    pub fn new(model: String) -> Self {
-        Self {
+    // ring не поддерживает post-quantum KEX, поэтому rustls помечает его default_provider как deprecated.
+    #[allow(deprecated)]
+    pub fn new(model: String) -> Result<Self, AgentError> {
+        rustls::crypto::ring::default_provider()
+            .install_default()
+            .map_err(|_| AgentError::Llm("failed to install ring crypto provider".into()))?;
+        let client = ClientBuilder::from_env()
+            .default_header("User-Agent", "Kilo-Code/4.110.0")
+            .max_retries(3)
+            .build()
+            .map_err(|e| AgentError::Llm(e.to_string()))?;
+        let max_tokens = std::env::var("TAI_MAX_TOKENS")
+            .ok()
+            .and_then(|v| v.parse::<i64>().ok())
+            .unwrap_or(16_384);
+        Ok(Self {
             model,
-            client: Client::with_config(
-                OpenAIConfig::default()
-                    .with_header("User-Agent", "Kilo-Code/4.110.0")
-                    .unwrap_or_else(|_| OpenAIConfig::default()),
-            ),
+            client,
+            max_tokens,
             tui: false,
-        }
+        })
     }
 }
-
-type MyStreamingType = Pin<Box<dyn Stream<Item = Result<Value, OpenAIError>> + Send>>;
 
 const MAX_RETRIES: usize = 3;
 
@@ -84,7 +115,7 @@ impl Agent for LlmAgent {
             resp.task.len()
         );
         let mut re_messages = messages;
-        re_messages.push(ChatCompletionRequestAssistantMessage::from(text.as_str()).into());
+        re_messages.push(LlmMessage::assistant(text.as_str()));
 
         for attempt in 1..=MAX_RETRIES {
             let edit_violations = check_edit_violations(&resp.segments, &state.outputs);
@@ -119,7 +150,7 @@ impl Agent for LlmAgent {
                 complaint.push_str(". ");
             }
             complaint.push_str("You may also include action blocks if needed.");
-            re_messages.push(ChatCompletionRequestUserMessage::from(complaint.as_str()).into());
+            re_messages.push(LlmMessage::user(complaint.as_str()));
 
             let (re_text, re_reasoning) = self.call_llm(&re_messages).await?;
             let re_resp = parse_response(&re_text).with_reasoning(&re_reasoning);
@@ -165,7 +196,7 @@ impl Agent for LlmAgent {
             resp.heredoc_violations = re_resp.heredoc_violations;
             resp.edit_parse_errors = re_resp.edit_parse_errors;
 
-            re_messages.push(ChatCompletionRequestAssistantMessage::from(re_text.as_str()).into());
+            re_messages.push(LlmMessage::assistant(re_text.as_str()));
         }
 
         // Final validation after all retries
@@ -204,25 +235,37 @@ impl Agent for LlmAgent {
 }
 
 impl LlmAgent {
-    #[allow(clippy::indexing_slicing)]
     async fn call_llm(
         &self,
-        messages: &[ChatCompletionRequestMessage],
+        messages: &[LlmMessage],
     ) -> Result<(String, String), AgentError> {
         info!("llm: building request for model '{}'", self.model);
-        let request = CreateChatCompletionRequestArgs::default()
-            .model(&self.model)
-            .messages(messages.to_vec())
-            .stream(true)
-            .build()?;
+
+        let mut systems: Vec<&str> = Vec::new();
+        let mut turn_messages: Vec<MessageParam> = Vec::new();
+        for m in messages {
+            match m.role {
+                LlmRole::System => systems.push(&m.text),
+                LlmRole::User => turn_messages.push(MessageParam::user(m.text.clone())),
+                LlmRole::Assistant => turn_messages.push(MessageParam::assistant(m.text.clone())),
+            }
+        }
+
+        let mut params = MessageCreateParams::new(
+            self.model.as_str(),
+            turn_messages,
+            self.max_tokens,
+        );
+        if !systems.is_empty() {
+            params = params.system(systems.join("\n\n"));
+        }
 
         info!("llm: creating stream...");
-        let mut stream: MyStreamingType = match self.client.chat().create_stream_byot(request).await
-        {
+        let mut stream = match self.client.messages().create_stream(params).await {
             Ok(s) => s,
             Err(e) => {
                 error!("llm: failed to create stream: {e}");
-                return Err(AgentError::Llm(e));
+                return Err(AgentError::Llm(e.to_string()));
             }
         };
 
@@ -232,10 +275,8 @@ impl LlmAgent {
 
         while let Some(result) = stream.next().await {
             match result {
-                Ok(res) => {
-                    if let Some(content) = res["choices"][0]["delta"]["reasoning_content"].as_str()
-                        && !content.is_empty()
-                    {
+                Ok(MessageStreamEvent::ContentBlockDelta(ev)) => match ev.delta {
+                    ContentBlockDelta::Thinking(t) if !t.thinking.is_empty() => {
                         if !thinks {
                             thinks = true;
                             if self.tui {
@@ -243,14 +284,11 @@ impl LlmAgent {
                             }
                         }
                         if self.tui {
-                            print!("{content}");
+                            print!("{}", t.thinking);
                         }
-                        reasoning.push_str(content);
+                        reasoning.push_str(&t.thinking);
                     }
-
-                    if let Some(content) = res["choices"][0]["delta"]["content"].as_str()
-                        && !content.is_empty()
-                    {
+                    ContentBlockDelta::Text(t) if !t.text.is_empty() => {
                         if thinks {
                             thinks = false;
                             if self.tui {
@@ -258,13 +296,16 @@ impl LlmAgent {
                             }
                         }
                         if self.tui {
-                            print!("{content}");
+                            print!("{}", t.text);
                         }
-                        text.push_str(content);
+                        text.push_str(&t.text);
                     }
-                }
+                    _ => {}
+                },
+                Ok(_) => {}
                 Err(e) => {
                     warn!("llm: stream error: {e:#?}");
+                    return Err(AgentError::Llm(e.to_string()));
                 }
             }
         }
@@ -283,16 +324,15 @@ impl LlmAgent {
 }
 
 #[must_use]
-fn state_to_messages(state: &State) -> Vec<ChatCompletionRequestMessage> {
-    let mut ms: Vec<ChatCompletionRequestMessage> =
-        vec![ChatCompletionRequestSystemMessage::from(state.system.clone()).into()];
+fn state_to_messages(state: &State) -> Vec<LlmMessage> {
+    let mut ms: Vec<LlmMessage> = vec![LlmMessage::system(state.system.clone())];
 
     let (regular, dashboard): (Vec<_>, Vec<_>) = state.segments.iter().partition(|s| !s.dashboard);
 
     for segment in regular {
         let agent_text = crate::response::serialize_blocks(std::slice::from_ref(segment));
         if !agent_text.trim().is_empty() {
-            ms.push(ChatCompletionRequestAssistantMessage::from(agent_text).into());
+            ms.push(LlmMessage::assistant(agent_text));
         }
         ms.push(build_user_window_message(segment, state));
     }
@@ -300,7 +340,7 @@ fn state_to_messages(state: &State) -> Vec<ChatCompletionRequestMessage> {
     for segment in dashboard {
         let agent_text = crate::response::serialize_blocks(std::slice::from_ref(segment));
         if !agent_text.trim().is_empty() {
-            ms.push(ChatCompletionRequestAssistantMessage::from(agent_text).into());
+            ms.push(LlmMessage::assistant(agent_text));
         }
         ms.push(build_user_window_message(segment, state));
     }
@@ -315,11 +355,11 @@ fn state_to_messages(state: &State) -> Vec<ChatCompletionRequestMessage> {
     body.push_str("\n\n");
     body.push_str(&state.instructions);
 
-    ms.push(ChatCompletionRequestUserMessage::from(body).into());
+    ms.push(LlmMessage::user(body));
     ms
 }
 
-fn build_user_window_message(segment: &ParsedBlock, state: &State) -> ChatCompletionRequestMessage {
+fn build_user_window_message(segment: &ParsedBlock, state: &State) -> LlmMessage {
     let mut text = String::new();
     writeln!(text, "## [{}]", segment.window).ok();
     if let Some(output) = state.outputs.get(&segment.window) {
@@ -333,7 +373,7 @@ fn build_user_window_message(segment: &ParsedBlock, state: &State) -> ChatComple
     } else {
         writeln!(text, "UNKNOWN OUTPUT\n").ok();
     }
-    ChatCompletionRequestUserMessage::from(text).into()
+    LlmMessage::user(text)
 }
 
 fn estimate_tokens(text: &str) -> usize {
@@ -374,7 +414,7 @@ fn render_window_summary(state: &State) -> String {
 }
 
 #[must_use]
-fn build_task_messages(state: &State, resp: &AgentResponse) -> Vec<ChatCompletionRequestMessage> {
+fn build_task_messages(state: &State, resp: &AgentResponse) -> Vec<LlmMessage> {
     let mut context = String::new();
 
     if !state.outputs.is_empty() {
@@ -450,17 +490,17 @@ Rules:
 - Be specific. Write enough to capture the essential context, but keep it concise.
 - If the original goal has been fully achieved, say so explicitly and set the next step to "Finish — use task:complete"."#;
 
-    let mut messages: Vec<ChatCompletionRequestMessage> = vec![
-        ChatCompletionRequestSystemMessage::from("You are the navigator in a pair programming session with an AI agent (the driver). The driver has zero memory between ticks and relies entirely on your task note. You see the driver's reasoning, prose, and commands, plus brief previews of command outputs (not full files or large outputs). Your job is to track the overall strategy, detect circular reasoning, question flawed assumptions, and set a clear task for the next tick. You are NOT the driver. Do not write code or commands.").into(),
-        ChatCompletionRequestUserMessage::from(context).into(),
+    let mut messages: Vec<LlmMessage> = vec![
+        LlmMessage::system("You are the navigator in a pair programming session with an AI agent (the driver). The driver has zero memory between ticks and relies entirely on your task note. You see the driver's reasoning, prose, and commands, plus brief previews of command outputs (not full files or large outputs). Your job is to track the overall strategy, detect circular reasoning, question flawed assumptions, and set a clear task for the next tick. You are NOT the driver. Do not write code or commands."),
+        LlmMessage::user(context),
     ];
 
     if !resp.segments.is_empty() {
         let raw = crate::response::serialize_blocks(&resp.segments);
-        messages.push(ChatCompletionRequestAssistantMessage::from(raw.as_str()).into());
+        messages.push(LlmMessage::assistant(raw));
     }
 
-    messages.push(ChatCompletionRequestUserMessage::from(prompt).into());
+    messages.push(LlmMessage::user(prompt));
     messages
 }
 
