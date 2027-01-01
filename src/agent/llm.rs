@@ -250,6 +250,15 @@ impl LlmAgent {
     // ring не поддерживает post-quantum KEX, поэтому rustls помечает его default_provider как deprecated.
     #[allow(deprecated)]
     pub fn new(model: String) -> Result<Self, AgentError> {
+        // В минимальных контейнерах (без ca-certificates) системные корни могут отсутствовать —
+        // используем встроенный Mozilla CA-бандл через SSL_CERT_FILE (поддерживается rustls-native-certs).
+        let ca_bundle_path = std::env::temp_dir().join("tai-embedded-ca-bundle.pem");
+        if std::fs::write(&ca_bundle_path, include_str!("ca-bundle.pem")).is_ok() {
+            unsafe {
+                std::env::set_var("SSL_CERT_FILE", &ca_bundle_path);
+            }
+        }
+
         rustls::crypto::ring::default_provider()
             .install_default()
             .map_err(|_| AgentError::Llm("failed to install ring crypto provider".into()))?;

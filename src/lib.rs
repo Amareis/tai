@@ -78,6 +78,7 @@ pub async fn run_server(
 
     if let Err(e) = server.run().await {
         error!("Server run error: {}", e);
+        return Err(e.into());
     }
     Ok(())
 }
