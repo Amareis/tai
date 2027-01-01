@@ -4,7 +4,7 @@ use crate::state::State;
 use crate::types::{BlockMode, ParsedBlock};
 use anthropic::types::messages::{
     ContentBlockDelta, ContentBlockStartEventContentBlock, MessageCreateParams, MessageParam,
-    MessageStreamEvent, Tool, ToolInputSchema, ToolUnion,
+    MessageStreamEvent, Tool, ToolChoice, ToolInputSchema, ToolUnion,
 };
 use anthropic::{Client, ClientBuilder};
 use async_trait::async_trait;
@@ -221,6 +221,20 @@ fn str_field(input: &Value, key: &str) -> String {
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_string()
+}
+
+/// Модель иногда сериализует объект целиком JSON-строкой в поле directive — разворачиваем.
+#[must_use]
+fn clean_directive(raw: String) -> String {
+    let trimmed = raw.trim();
+    if trimmed.starts_with('{')
+        && let Ok(v) = serde_json::from_str::<Value>(trimmed)
+        && let Some(inner) = v.get("directive").and_then(Value::as_str)
+        && !inner.trim().is_empty()
+    {
+        return inner.trim().to_string();
+    }
+    raw
 }
 
 #[must_use]
@@ -488,6 +502,7 @@ impl LlmAgent {
         messages: &[LlmMessage],
         tools: Vec<ToolUnion>,
         max_tokens: i64,
+        force_tool: bool,
     ) -> Result<LlmCallOutput, AgentError> {
         info!("llm: building request for model '{}'", model);
 
@@ -508,6 +523,9 @@ impl LlmAgent {
         }
         if !tools.is_empty() {
             params = params.tools(tools);
+        }
+        if force_tool {
+            params = params.tool_choice(ToolChoice::any());
         }
 
         info!("llm: creating stream...");
@@ -700,6 +718,7 @@ impl LlmAgent {
                 &messages,
                 navigate_tool_schema(),
                 self.nav_max_tokens,
+                true,
             )
             .await;
 
@@ -717,7 +736,7 @@ impl LlmAgent {
                     if ph.is_empty() {
                         ph = current_phase.to_string();
                     }
-                    let dir = str_field(&input, "directive");
+                    let dir = clean_directive(str_field(&input, "directive"));
                     let fs = str_field(&input, "fold_summary");
                     let sn = str_field(&input, "state_note");
                     let fa = input.get("finish_approved").and_then(Value::as_bool).unwrap_or(false);
@@ -889,7 +908,7 @@ impl Agent for LlmAgent {
 
         let mut messages = driver_messages;
         let out = self
-            .call_llm(&self.model, &messages, tools_schema(), self.max_tokens)
+            .call_llm(&self.model, &messages, tools_schema(), self.max_tokens, false)
             .await?;
         let assistant_hist = assistant_history_text(&out);
         let mut last_prose_for_nav = out.text.clone();
@@ -925,7 +944,7 @@ impl Agent for LlmAgent {
             messages.push(LlmMessage::user(complaint));
 
             let re_out = self
-                .call_llm(&self.model, &messages, tools_schema(), self.max_tokens)
+                .call_llm(&self.model, &messages, tools_schema(), self.max_tokens, false)
                 .await?;
             let re_hist = assistant_history_text(&re_out);
             let re_resp = response_from_tools(re_out);
