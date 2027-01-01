@@ -21,7 +21,7 @@ const MAX_WINDOW_CHARS: usize = 30_000;
 
 const DRIVER_SYSTEM_PROMPT: &str = "\
 You are `tai`, a terminal coding agent. You run in a continuous multi-turn tool-calling loop with persistent history (your memory between turns is preserved automatically).
-Act through the provided tools (`exec`, `watch`, `file`, `close`, `ask`, `write`, `edit`, `task_complete`). Do NOT write markdown code blocks or heredocs for commands — call the tools directly. Brief prose before tool calls is fine.
+Act through the provided tools (`exec`, `watch`, `file`, `close`, `ask`, `write`, `edit`, `report_issue`, `task_complete`). Do NOT write markdown code blocks or heredocs for commands — call the tools directly. Brief prose before tool calls is fine.
 
 Rules:
 1. No speculation: never describe results you have not seen in tool outputs. Tool results arrive in a following user message after commands execute.
@@ -33,7 +33,8 @@ Rules:
 7. Call `task_complete` ONLY as a standalone response after verification results have been seen (never together with other commands or edits). Never mark complete with unverified claims or leftover test artifacts in the project.
 8. Context resets are decided ONLY by the navigator — never decide on your own to wipe context or start from scratch because you feel confused. If you receive a `[Context reset requested by navigator]` message, the decision is final: call `prepare_handoff` ONCE with non-empty `files` (key source files needed for the next task, paths like `work/src/...`) and `commands` (small read-only status checks), plus terse `notes` on verified progress and pitfalls. Never answer with prose only and never intentionally choose an empty carry. Otherwise leave `prepare_handoff` unused.
 9. Terse technical style: write explanations and `notes` as short keyword-dense fragments/bullets (exact paths, commands, flags, errors, ->), not full polished sentences. No politeness filler, no repeating instructions back. Keep prose before tool calls to <=1-2 short lines.
-10. Messages starting with `[Navigator question` are socratic questions from a critic about rationale or alternatives, NOT orders. Answer briefly (verify against code/tests first if unsure), weigh any `Alternatives` (you may pick a different option of your own), then act as you judge technically best — if you reject a suggested alternative, explain why in 1 short clause.";
+10. Messages starting with `[Navigator question` are socratic questions from a critic about rationale or alternatives, NOT orders. Answer briefly (verify against code/tests first if unsure), weigh any `Alternatives` (you may pick a different option of your own), then act as you judge technically best — if you reject a suggested alternative, explain why in 1 short clause.
+11. `report_issue(title, detail, severity?, blocking?)` is your single channel for reporting problems. Default `blocking: false` is for unrelated side issues you notice: they go to the navigator backlog with an ack on the next turn while you keep working. Use `blocking: true` when genuinely stuck or confused (file contents on disk contradict your memory of your own edits, repeated approaches keep failing, unclear strategic next step): call `report_issue` ALONE (no exec/edit/write in the same response) — the harness pauses your turn, asks the navigator synchronously and returns its decision to you inside the same step. Follow that decision; never respond to confusion by wiping context yourself or burning turns on git forensics.";
 
 const NAVIGATOR_SYSTEM_PROMPT: &str = "\
 You are the navigator — a passenger with the map, NOT the driver. The driver alone holds the steering wheel and chooses tools, commands and edit text. Your job is strategic direction, task board hygiene and context memory hygiene (CLM folding) — never driving the wheel for it.
@@ -56,6 +57,7 @@ You have THREE tools — choose exactly ONE per turn:
 3. `direct` IS AN EXCEPTION (adds a directive message to driver context). Use it ONLY for these narrow reasons:
 - Phase/subtask transition AFTER real completion: current subtask is actually fixed AND verified by seen test outputs — then state next goal/priority (optionally with `reset_next_goal` for multi-ticket clean-slate switch). Never transition a phase merely to fold its span or because its message count grew.
 - Genuine strategic stall confirmed AFTER questioning (or >=3 failed attempts with no progress from questions): recommend changing APPROACH CATEGORY without literal code/regexes, or set one forced criterion.
+- Blocking driver report (`## Driver BLOCKING report_issue` observation): driver is paused mid-turn waiting for your answer. Respond with `direct` (goal/approach category/criteria) or `ask_driver` or `reset_next_goal` (if clean reset genuinely needed) — NEVER a bare silent `continue_work` on a blocking report.
 - Finish review rejection: driver requested finish without sufficient evidence or with possible leftover artifacts -> set `finish_approved: false` and state only which acceptance criteria remain unverified (driver chooses the exact commands to verify).
 - Context hygiene / planning structure: context reset (`reset_next_goal`), `task_order` for multi-task execution after recon data is available, or `backlog` status updates.
 
@@ -86,10 +88,21 @@ struct PendingTool {
     initial: Value,
 }
 
+const MAX_BLOCKING_REPORTS_PER_STEP: usize = 2;
+
+struct BacklogItem {
+    id: usize,
+    title: String,
+    detail: String,
+}
+
 struct DriverInner {
     initialized: bool,
     original_goal: String,
     history: Vec<LlmMessage>,
+    backlog: Vec<BacklogItem>,
+    next_backlog_id: usize,
+    pending_acks: Vec<String>,
     phase_start: usize,
     current_phase: String,
     last_directive: String,
@@ -196,6 +209,17 @@ fn tools_schema() -> Vec<ToolUnion> {
             &["path", "search", "replace"],
         ),
         tool_def(
+            "report_issue",
+            "Report a problem. Default blocking=false: record an unrelated side issue to navigator backlog without pausing work. blocking=true: pause your turn and synchronously get the navigator's decision on how to proceed (call ALONE, never becomes a shell command).",
+            json!({
+                "title": {"type": "string", "description": "Short problem title."},
+                "detail": {"type": "string", "description": "What happened, concrete evidence observed, what you already tried."},
+                "severity": {"type": "string", "description": "Optional severity hint (low/medium/high)."},
+                "blocking": {"type": "boolean", "description": "false (default): non-blocking backlog entry + ack next turn. true: synchronous navigator decision returned inside this same step; call alone without shell/edit tools."}
+            }),
+            &["title", "detail"],
+        ),
+        tool_def(
             "task_complete",
             "Finish the session with a final result summary. Call ALONE (no other tool calls in the same response) and ONLY after verification results are seen.",
             json!({"summary": {"type": "string"}}),
@@ -256,6 +280,7 @@ fn navigate_tool_schema() -> Vec<ToolUnion> {
     ]
 }
 
+#[derive(Debug, Clone)]
 struct NavDecision {
     intervened: bool,
     phase: String,
@@ -431,6 +456,58 @@ fn handoff_carry_is_empty(files: &[String], commands: &[String]) -> bool {
     files.is_empty() && commands.is_empty()
 }
 
+/// Разбирает `report_issue` вызовы до построения сегментов: неблокирующие кладёт в бэклог
+/// и готовит ack, блокирующие возвращает как форматированные репорты для навигатора.
+/// Возвращает только строки блокирующих репортов (их дальше обрабатывает `step`).
+#[must_use]
+fn process_report_issue_tool_calls(
+    tool_calls: &[Value],
+    items: &mut Vec<BacklogItem>,
+    next_id: &mut usize,
+    acks: &mut Vec<String>,
+) -> Vec<String> {
+    let mut blocking = Vec::new();
+    for c in tool_calls {
+        if c.get("name").and_then(Value::as_str) != Some("report_issue") {
+            continue;
+        }
+        let inp = c.get("input").cloned().unwrap_or(Value::Null);
+        let detail = str_field(&inp, "detail");
+        let mut title = str_field(&inp, "title").trim().to_string();
+        if title.is_empty() {
+            title = truncate_chars(detail.trim(), 80).replace('\n', " ");
+        }
+        let severity = str_field(&inp, "severity");
+        let is_blocking = inp.get("blocking").and_then(Value::as_bool).unwrap_or(false);
+        if is_blocking {
+            blocking.push(format!(
+                "Title: {title}\nSeverity: {}\nDetail:\n{detail}",
+                if severity.trim().is_empty() { "unspecified" } else { severity.trim() }
+            ));
+        } else {
+            let id = *next_id;
+            *next_id += 1;
+            items.push(BacklogItem { id, title: title.clone(), detail });
+            acks.push(format!("Issue #{id} recorded in navigator backlog — continue your current task"));
+        }
+    }
+    blocking
+}
+
+#[must_use]
+fn format_nav_report_answer(dec: &NavDecision) -> String {
+    if !dec.ask_question.trim().is_empty() {
+        return format_navigator_question(&dec.ask_question, &dec.ask_options);
+    }
+    if !dec.directive.trim().is_empty() {
+        return format!(
+            "[Navigator answer to your report_issue (blocking) | phase: {}]\n{}",
+            dec.phase, dec.directive
+        );
+    }
+    "[Navigator answer to your report_issue (blocking)]\nNavigator reviewed your report and found no strategic redirection needed: proceed with your current goal, verify file state directly from fresh tool outputs rather than assumptions, and continue.".to_string()
+}
+
 fn response_from_tools(out: LlmCallOutput) -> AgentResponse {
     let mut resp = if out.tool_calls.is_empty() {
         parse_response(&out.text)
@@ -462,6 +539,7 @@ fn response_from_tools(out: LlmCallOutput) -> AgentResponse {
                 resp.task = str_field(&input, "summary");
                 continue;
             }
+            // `report_issue` and `prepare_handoff` are internal: never become shell segments.
             _ => continue,
         };
         if window.trim().is_empty() {
@@ -562,6 +640,9 @@ impl LlmAgent {
                 initialized: false,
                 original_goal: String::new(),
                 history: Vec::new(),
+                backlog: Vec::new(),
+                next_backlog_id: 1,
+                pending_acks: Vec::new(),
                 phase_start: 0,
                 current_phase: "explore".into(),
                 last_directive: String::new(),
@@ -610,9 +691,22 @@ impl LlmAgent {
     fn build_navigator_obs(inner: &DriverInner, nav_preview: &str, ask_streak: usize) -> String {
         let est_tokens: usize = inner.history.iter().map(|m| m.text.len()).sum::<usize>() / 4;
         let span_msgs = inner.history.len().saturating_sub(inner.phase_start);
+        let backlog_summary = if inner.backlog.is_empty() {
+            "(empty)".to_string()
+        } else {
+            inner
+                .backlog
+                .iter()
+                .rev()
+                .take(8)
+                .map(|b| format!("#{} {} ({})", b.id, b.title, truncate_chars(&b.detail, 140).replace('\n', " ")))
+                .collect::<Vec<_>>()
+                .join("; ")
+        };
         format!(
-            "- Current phase in tracker: {}\n- Driver's latest reasoning/prose:\n{}\n- Driver's latest tool calls:\n{}\n- Latest tool results (previews):\n{}\n- Driver context stats: {} history messages (~{} tokens est.), unfolded phase span {} messages.\n- Consecutive ask_driver streak: {ask_streak} (max 3 on same issue).\nCall `continue_work`, `ask_driver` or `direct` tool now.",
+            "- Current phase in tracker: {}\n- Driver backlog of reported side issues: {}\n- Driver's latest reasoning/prose:\n{}\n- Driver's latest tool calls:\n{}\n- Latest tool results (previews):\n{}\n- Driver context stats: {} history messages (~{} tokens est.), unfolded phase span {} messages.\n- Consecutive ask_driver streak: {ask_streak} (max 3 on same issue).\nCall `continue_work`, `ask_driver` or `direct` tool now.",
             inner.current_phase,
+            backlog_summary,
             truncate_chars(&inner.last_driver_prose, 1_800),
             truncate_chars(&inner.last_driver_actions, 2_000),
             truncate_chars(nav_preview, 4_000),
@@ -1189,7 +1283,13 @@ impl Agent for LlmAgent {
                         uniq_windows.push(w.clone());
                     }
                 }
-                let results_msg = Self::render_results_message(state, &uniq_windows);
+                let mut results_msg = Self::render_results_message(state, &uniq_windows);
+                if !inner.pending_acks.is_empty() {
+                    results_msg.push_str("\n\nNavigator backlog acks:\n");
+                    for ack in inner.pending_acks.drain(..) {
+                        let _ = writeln!(results_msg, "- {ack}");
+                    }
+                }
                 inner.history.push(LlmMessage::user(results_msg.clone()));
                 inner.pending_windows.clear();
                 results_msg
@@ -1201,7 +1301,7 @@ impl Agent for LlmAgent {
         };
 
         let nav_dec = self
-            .run_navigator(nav_prompt, &original_goal_for_nav, &current_phase_for_nav, self.tui, false)
+            .run_navigator(nav_prompt.clone(), &original_goal_for_nav, &current_phase_for_nav, self.tui, false)
             .await;
 
         let (driver_messages, original_goal, phase_for_status, directive_for_status) =
@@ -1274,23 +1374,111 @@ impl Agent for LlmAgent {
             };
 
         let mut messages = driver_messages;
-        let out = self
-            .call_llm(&self.model, &messages, tools_schema(), self.max_tokens, None)
-            .await?;
-        let assistant_hist = assistant_history_text(&out);
-        let mut last_prose_for_nav = out.text.clone();
-        last_prose_for_nav.push_str("\n");
-        last_prose_for_nav.push_str(&truncate_chars(&out.reasoning, 1_200));
+        let mut assistant_hist: String;
+        let mut last_prose_for_nav: String;
+        let mut resp: AgentResponse;
+        let mut report_rounds_used = 0usize;
+        let mut tail_push_assistant = true;
 
-        let mut resp = response_from_tools(out);
+        loop {
+            let out = self
+                .call_llm(&self.model, &messages, tools_schema(), self.max_tokens, None)
+                .await?;
+            assistant_hist = assistant_history_text(&out);
+            last_prose_for_nav = out.text.clone();
+            last_prose_for_nav.push('\n');
+            last_prose_for_nav.push_str(&truncate_chars(&out.reasoning, 1_200));
+
+            let blocking_reports = {
+                let mut guard = self
+                    .inner
+                    .lock()
+                    .map_err(|_| AgentError::Llm("driver state lock poisoned".into()))?;
+                let DriverInner { backlog, next_backlog_id, pending_acks, .. } = &mut *guard;
+                process_report_issue_tool_calls(&out.tool_calls, backlog, next_backlog_id, pending_acks)
+            };
+            let mut round_resp = response_from_tools(out);
+
+            if blocking_reports.is_empty() {
+                info!(
+                    "llm step: driver produced {} segments (tool bridge), complete={}, task {} bytes",
+                    round_resp.segments.len(),
+                    round_resp.complete,
+                    round_resp.task.len()
+                );
+                messages.push(LlmMessage::assistant(assistant_hist.clone()));
+                resp = round_resp;
+                break;
+            }
+
+            // Блокирующий репорт приостанавливает ход: команды из этого ответа НЕ исполняются.
+            round_resp.segments.clear();
+            round_resp.complete = false;
+            messages.push(LlmMessage::assistant(assistant_hist.clone()));
+            if let Ok(mut inner) = self.inner.lock() {
+                inner.history.push(LlmMessage::assistant(assistant_hist.clone()));
+            }
+
+            if report_rounds_used >= MAX_BLOCKING_REPORTS_PER_STEP {
+                let limit_msg = "[Report limit for this turn reached] You already made the maximum blocking report_issue calls in this step. Proceed on the next turn with concrete verification (read fresh code, run focused tests) without further report_issue calls immediately.".to_string();
+                messages.push(LlmMessage::user(limit_msg.clone()));
+                if let Ok(mut inner) = self.inner.lock() {
+                    inner.history.push(LlmMessage::user(limit_msg));
+                }
+                tail_push_assistant = false;
+                warn!("blocking report_issue limit ({MAX_BLOCKING_REPORTS_PER_STEP}) reached inside one step");
+                resp = round_resp;
+                break;
+            }
+            report_rounds_used += 1;
+            let report_text = blocking_reports.join("\n\n---\n\n");
+            info!(
+                "driver blocking report_issue #{}: {} bytes -> synchronous navigator review",
+                report_rounds_used,
+                report_text.len()
+            );
+            if self.tui {
+                println!("\n[DRIVER BLOCKING report_issue] {}\n", truncate_chars(&report_text, 500));
+            }
+
+            let report_obs = format!(
+                "## Driver BLOCKING report_issue — driver is PAUSED waiting for your decision in this same turn\nThe driver explicitly reported a problem and cannot run tools until you answer. Give a concrete strategic decision for what it should do next: `direct` (approach/goal/criteria, <=50 words, no shell commands or regexes), `ask_driver` (if you need one clarification), or `reset_next_goal` + `directive` handoff summary (if a clean context reset genuinely helps). Do NOT answer a blocking report with a bare silent `continue_work`.\n\nDriver's report:\n{report_text}\n\nContext (latest driver state before report):\n{nav_prompt}"
+            );
+            let dec = self
+                .run_navigator(report_obs, &original_goal_for_nav, &current_phase_for_nav, self.tui, false)
+                .await;
+
+            if !dec.reset_next_goal.trim().is_empty() {
+                let prev_hist = messages.clone();
+                let reset_hist = self
+                    .prepare_driver_reset(&prev_hist, &dec.reset_next_goal, &dec.directive, &original_goal_for_nav, state)
+                    .await;
+                messages = reset_hist.clone();
+                let mut inner = self
+                    .inner
+                    .lock()
+                    .map_err(|_| AgentError::Llm("driver state lock poisoned".into()))?;
+                inner.history = reset_hist;
+                inner.phase_start = inner.history.len();
+                if !dec.phase.is_empty() {
+                    inner.current_phase = dec.phase.clone();
+                }
+                inner.last_directive = format!("Context reset approved via blocking report_issue: {}", dec.reset_next_goal);
+            } else {
+                let answer = format_nav_report_answer(&dec);
+                messages.push(LlmMessage::user(answer.clone()));
+                if let Ok(mut inner) = self.inner.lock() {
+                    inner.history.push(LlmMessage::user(answer));
+                }
+            }
+        }
+
         info!(
             "llm step: driver produced {} segments (tool bridge), complete={}, task {} bytes",
             resp.segments.len(),
             resp.complete,
             resp.task.len()
         );
-
-        messages.push(LlmMessage::assistant(assistant_hist.clone()));
 
         for _attempt in 1..=MAX_RETRIES {
             let edit_violations = check_edit_violations(&resp.segments, &state.outputs);
@@ -1403,7 +1591,9 @@ impl Agent for LlmAgent {
             inner.pending_windows = pending_windows;
             inner.last_driver_prose = truncate_chars(&last_prose_for_nav, 2_000);
             inner.last_driver_actions = assistant_hist.clone();
-            inner.history.push(LlmMessage::assistant(assistant_hist));
+            if tail_push_assistant {
+                inner.history.push(LlmMessage::assistant(assistant_hist));
+            }
         }
 
         Ok(resp)
@@ -1443,7 +1633,7 @@ mod tests {
             "commands": ["cd work && git status --short"],
             "notes": "T1 done; tests 116 pass"
         });
-        let (files, commands, notes) = parse_prepare_handoff_input(&input);
+        let (files, commands, _notes) = parse_prepare_handoff_input(&input);
         assert_eq!(files, vec!["work/src/agent/llm.rs".to_string()]);
         assert_eq!(commands.len(), 1);
         assert!(!handoff_carry_is_empty(&files, &commands));
@@ -1453,6 +1643,59 @@ mod tests {
         // Notes alone without fresh files/commands still count as an empty carry:
         assert!(handoff_carry_is_empty(&f2, &c2));
         assert!(handoff_carry_is_empty(&[], &[]));
+    }
+
+    #[test]
+    fn test_report_issue_routing_and_never_shell_segments() {
+        let calls = vec![
+            json!({"name": "report_issue", "input": {"title": "Flaky unrelated test", "detail": "Fails once locally", "severity": "low"}}),
+            json!({"name": "report_issue", "input": {"title": "Confused by disk state", "detail": "llm.rs changed unexpectedly", "blocking": true}}),
+        ];
+        let mut items: Vec<BacklogItem> = Vec::new();
+        let mut next_id = 1usize;
+        let mut acks: Vec<String> = Vec::new();
+        let blocking = process_report_issue_tool_calls(&calls, &mut items, &mut next_id, &mut acks);
+
+        assert_eq!(items.len(), 1);
+        assert_eq!(items.first().map(|i| i.id), Some(1));
+        assert_eq!(next_id, 2);
+        assert_eq!(acks, vec!["Issue #1 recorded in navigator backlog — continue your current task".to_string()]);
+        assert_eq!(blocking.len(), 1);
+        assert!(blocking.first().is_some_and(|b| b.contains("Confused by disk state")));
+
+        let out = LlmCallOutput {
+            text: String::new(),
+            reasoning: String::new(),
+            tool_calls: calls,
+        };
+        let resp = response_from_tools(out);
+        assert_eq!(resp.segments.len(), 0, "report_issue must never produce executable shell segments");
+        assert!(!resp.complete);
+    }
+
+    #[test]
+    fn test_format_nav_report_answer_variants() {
+        let base = NavDecision {
+            intervened: true,
+            phase: "implement".to_string(),
+            directive: "Check fresh diff before editing".to_string(),
+            ask_question: String::new(),
+            ask_options: Vec::new(),
+            fold_summary: String::new(),
+            finish_approved: false,
+            reset_next_goal: String::new(),
+        };
+        assert!(format_nav_report_answer(&base).contains("Check fresh diff before editing"));
+
+        let mut q = base.clone();
+        q.directive = String::new();
+        q.ask_question = "Which assumption failed first?".to_string();
+        assert!(format_nav_report_answer(&q).contains("Which assumption failed first?"));
+
+        let mut silent = base;
+        silent.intervened = false;
+        silent.directive = String::new();
+        assert!(format_nav_report_answer(&silent).contains("found no strategic redirection"));
     }
 
     #[test]
