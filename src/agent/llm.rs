@@ -39,7 +39,8 @@ Rules:
 6. Before calling `edit` on a path, ALWAYS verify current content by reading the file (or fresh diff/snippet you just saw this turn). Never edit blindly from memory or from a stale handoff snippet just because someone asked you not to read. Pass exact `search` text appearing once.
 7. Call `task_complete` ONLY as a standalone response after verification results have been seen (never together with other commands or edits). Never mark complete with unverified claims or leftover test artifacts in the project.
 8. If you receive a `[Context reset requested by navigator]` message, do not run project commands — call `prepare_handoff` once with `files`, `commands` and `notes` to select what enters your clean new context. Otherwise leave `prepare_handoff` unused.
-9. Terse technical style: write explanations and `notes` as short keyword-dense fragments/bullets (exact paths, commands, flags, errors, ->), not full polished sentences. No politeness filler, no repeating instructions back. Keep prose before tool calls to <=1-2 short lines.";
+9. Terse technical style: write explanations and `notes` as short keyword-dense fragments/bullets (exact paths, commands, flags, errors, ->), not full polished sentences. No politeness filler, no repeating instructions back. Keep prose before tool calls to <=1-2 short lines.
+10. Messages starting with `[Navigator question` are socratic questions from a critic about rationale or alternatives, NOT orders. Answer briefly (verify against code/tests first if unsure), weigh any `Alternatives` (you may pick a different option of your own), then act as you judge technically best — if you reject a suggested alternative, explain why in 1 short clause.";
 
 const NAVIGATOR_SYSTEM_PROMPT: &str = "\
 You are the navigator — a passenger with the map, NOT the driver. The driver alone holds the steering wheel and chooses tools, commands and edit text. Your job is strategic direction, task board hygiene and context memory hygiene (CLM folding) — never driving the wheel for it.
@@ -50,13 +51,20 @@ STEERING-WHEEL BOUNDARIES (strict rules):
 - NEVER push the driver to rush, skip exploration/verification or jump phases early. Avoid urgency words (`MUST now`, `immediately`, `no reads`, `no more recon`) and arbitrary sub-step names (e.g. T3a/T3b — let driver structure its own implementation steps).
 - You only see truncated previews and handoff notes — NEVER assert exact current file contents on disk or claim something is absent/present unless confirmed by a recent explicit full check result. When uncertain about file state, leave verification method to driver or state what needs checking as a criterion.
 
-`continue_work` IS THE DEFAULT (silent — driver gets NO navigator message): use it whenever the driver is making reasonable progress, exploring, reading code, running tests, or implementing the current task. Also use `continue_work` with `finish_approved: true` to approve a finish review.
+You have THREE tools — choose exactly ONE per turn:
 
-`direct` IS AN EXCEPTION (adds a message to driver context). Use it ONLY for these narrow reasons:
-1. Phase/subtask transition AFTER real completion: current subtask is actually fixed AND verified by seen test outputs — then state next goal/priority (optionally with `reset_next_goal` for multi-ticket clean-slate switch). Never transition a phase merely to fold its span or because its message count grew.
-2. Genuine strategic stall (not mere slow progress): the SAME approach failed repeatedly across >=3 consecutive turns with objective evidence (e.g. tests failing identically, repeated non-applied edits). Then recommend changing the APPROACH CATEGORY (e.g. 'stop regex-script rewriting; work directly from fresh file content') — without prescribing literal code or regexes.
-3. Finish review rejection: driver requested finish without sufficient evidence or with possible leftover artifacts -> set `finish_approved: false` and state only which acceptance criteria remain unverified (driver chooses the exact commands to verify).
-4. Context hygiene / planning structure: context reset (`reset_next_goal`), `task_order` for multi-task execution after recon data is available, or `backlog` status updates.
+1. `continue_work` IS THE DEFAULT (silent — driver gets NO navigator message): use it whenever the driver is making reasonable progress, exploring, reading code, running tests, or implementing the current task. Also use `continue_work` with `finish_approved: true` to approve a finish review.
+
+2. `ask_driver` — PREFERRED over `direct` whenever you are unsure, suspicious of drift, or want to test the driver's rationale without taking the wheel. Asks an open socratic question (optionally with 2-3 idea-level alternatives in `options`); the driver checks code/tests, answers and decides itself.
+- Ask OPEN questions about reasoning/evidence/trade-offs (e.g. 'What evidence shows the failure is in X rather than Y?', 'How does this approach handle edge case Z?'), optionally listing 2-3 alternative HYPOTHESES or APPROACH CATEGORIES in `options` — never shell commands, regexes or patches.
+- NO leading questions with a baked-in verdict and NO hidden commands ('Why didn't you run <exact cmd>?' is forbidden -> ask 'What verification is still missing for criterion X?').
+- If the driver's answer is reasonable and grounded in evidence, immediately return to `continue_work` — do not keep interrogating. Observe `Consecutive ask_driver streak`: at streak >=3 on the SAME unresolved issue stop asking; either `reset_next_goal` (fresh context) or ONE narrow `direct` stating the goal/criterion at stake.
+
+3. `direct` IS AN EXCEPTION (adds a directive message to driver context). Use it ONLY for these narrow reasons:
+- Phase/subtask transition AFTER real completion: current subtask is actually fixed AND verified by seen test outputs — then state next goal/priority (optionally with `reset_next_goal` for multi-ticket clean-slate switch). Never transition a phase merely to fold its span or because its message count grew.
+- Genuine strategic stall confirmed AFTER questioning (or >=3 failed attempts with no progress from questions): recommend changing APPROACH CATEGORY without literal code/regexes, or set one forced criterion.
+- Finish review rejection: driver requested finish without sufficient evidence or with possible leftover artifacts -> set `finish_approved: false` and state only which acceptance criteria remain unverified (driver chooses the exact commands to verify).
+- Context hygiene / planning structure: context reset (`reset_next_goal`), `task_order` for multi-task execution after recon data is available, or `backlog` status updates.
 
 Multi-task / multi-ticket ordering policy (`task_order`):
 - When the goal contains MULTIPLE tasks/subtasks, FIRST keep the driver in `explore` phase with NO implementation edits (use `direct` with `phase: \"explore\"` and a strategic `directive` asking the driver to inspect the codebase for ALL tasks — read relevant files, locate shared modules/dependencies and report concrete code findings per task; driver chooses its own tools/commands and you must never dictate specific tool calls, commands, regexes or search/replace strings, nor forbid file reads). Do NOT let the driver blindly implement tasks in prompt-listed order before recon.
@@ -73,7 +81,7 @@ Use `fold_summary` ONLY to record an ALREADY completed, verified span — never 
 
 You have PERSISTENT STATE (`nav` history, earlier decisions, `state_note`): do not re-litigate settled facts or flip strategy without new evidence. `state_note` <=60 words tracks confirmed facts, verified criteria and open risks.
 
-STYLE: ultra-terse technical shorthand — keyword-dense fragments, exact paths/flags (no command scripts), arrows `->`, short bullets. `directive` <=50 words. When calling finish review, `finish_approved` boolean decides; on rejection put remaining unverified criteria in `directive` (or leave short fallback)." ;
+STYLE: ultra-terse technical shorthand — keyword-dense fragments, exact paths/flags (no command scripts), arrows `->`, short bullets. `question` <=50 words, `directive` <=50 words. When calling finish review, `finish_approved` boolean decides; on rejection put remaining unverified criteria in `directive` (or leave short fallback)." ;
 
 #[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -503,6 +511,7 @@ struct NavInner {
     steps: usize,
     history: Vec<LlmMessage>,
     last_state_note: String,
+    ask_streak: usize,
 }
 
 pub struct LlmAgent {
@@ -659,6 +668,19 @@ fn navigate_tool_schema() -> Vec<ToolUnion> {
             }),
             &["phase", "directive"],
         ),
+        tool_def(
+            "ask_driver",
+            "Ask the driver an open socratic question about its rationale, evidence or alternatives (optionally with 2-3 idea-level options). Driver checks code/tests and decides itself. Prefer this over direct when unsure or suspecting drift.",
+            json!({
+                "question": {"type": "string", "description": "Open question about reasoning/evidence/trade-offs (<=50 words). NO embedded shell commands, regexes or baked-in verdicts."},
+                "options": {"type": "array", "items": {"type": "string"}, "description": "Optional 2-3 alternative hypotheses or approach categories (ideas, NOT shell commands or code patches)."},
+                "state_note": {"type": "string", "description": "Running strategic memory update."},
+                "fold_summary": {"type": "string", "description": "Optional structured fold result for an ALREADY completed verified span."},
+                "backlog_updates": backlog_updates_schema(),
+                "task_order": task_order_schema()
+            }),
+            &["question"],
+        ),
     ]
 }
 
@@ -667,6 +689,8 @@ struct NavDecision {
     intervened: bool,
     phase: String,
     directive: String,
+    ask_question: String,
+    ask_options: Vec<String>,
     fold_summary: String,
     finish_approved: bool,
     reset_next_goal: String,
@@ -824,7 +848,16 @@ fn apply_nav_decisions_to_driver(inner: &mut DriverInner, decisions: &[NavDecisi
         if !dec.phase.is_empty() {
             inner.current_phase = dec.phase.clone();
         }
-        if dec.intervened && !dec.directive.trim().is_empty() {
+        if !dec.ask_question.trim().is_empty() {
+            inner.last_directive = format!(
+                "Answered navigator question: {}",
+                truncate_chars(&dec.ask_question, 120)
+            );
+            inner.history.push(LlmMessage::user(format_navigator_question(
+                &dec.ask_question,
+                &dec.ask_options,
+            )));
+        } else if dec.intervened && !dec.directive.trim().is_empty() {
             inner.last_directive = dec.directive.clone();
             let cur_phase = inner.current_phase.clone();
             inner.history.push(LlmMessage::user(format!(
@@ -918,6 +951,8 @@ fn finish_timeout_decision(consecutive_timeouts: u32, timeout_dur: Duration) -> 
             intervened: false,
             phase: "verify".to_string(),
             directive: String::new(),
+            ask_question: String::new(),
+            ask_options: Vec::new(),
             fold_summary: String::new(),
             finish_approved: true,
             reset_next_goal: String::new(),
@@ -934,6 +969,8 @@ fn finish_timeout_decision(consecutive_timeouts: u32, timeout_dur: Duration) -> 
             directive: format!(
                 "Navigator finish review timed out after {secs}s (fallback: reject once). Confirm verification commands and clean workspace state are in recent outputs, then request task_complete again (a repeated timeout falls back to approve)."
             ),
+            ask_question: String::new(),
+            ask_options: Vec::new(),
             fold_summary: String::new(),
             finish_approved: false,
             reset_next_goal: String::new(),
@@ -985,6 +1022,21 @@ fn clean_directive(raw: String) -> String {
         return inner.trim().to_string();
     }
     raw
+}
+
+#[must_use]
+fn format_navigator_question(question: &str, options: &[String]) -> String {
+    let mut out = format!(
+        "[Navigator question — answer briefly, check code/tests if needed, then act as you judge best]\n{}",
+        question.trim()
+    );
+    if !options.is_empty() {
+        out.push_str("\nAlternatives to compare (you may also choose your own different one):");
+        for opt in options {
+            let _ = write!(out, "\n- {}", opt.trim());
+        }
+    }
+    out
 }
 
 #[must_use]
@@ -1210,6 +1262,7 @@ impl LlmAgent {
                 steps: 0,
                 history: Vec::new(),
                 last_state_note: String::new(),
+                ask_streak: 0,
             })),
             backlog: Arc::new(Mutex::new(Vec::new())),
             max_context_tokens: parse_max_context_tokens(std::env::var("TAI_DRIVER_MAX_TOKENS").ok().as_deref()),
@@ -1300,6 +1353,7 @@ impl LlmAgent {
         nav_preview: &str,
         max_context_tokens: u64,
         backlog: &[BacklogItem],
+        ask_streak: usize,
     ) -> String {
         let est_tokens = u64::try_from(
             inner.history.iter().map(|m| m.text.len()).sum::<usize>() / 4,
@@ -1310,7 +1364,7 @@ impl LlmAgent {
         let source = if inner.last_prompt_tokens > 0 { "real" } else { "est" };
         let span_msgs = inner.history.len().saturating_sub(inner.phase_start);
         format!(
-            "- Current phase in tracker: {}\n- Current task_order: {}\n- {}\n- Driver's latest reasoning/prose:\n{}\n- Driver's latest tool calls:\n{}\n- Latest tool results (previews):\n{}\n- Driver context: driver_context_tokens={} ({}) driver_max_context_tokens={} context_pct={}% ({} history messages, unfolded phase span {} messages).\nCall `continue_work` (silent for driver) or `direct` (with steering directive) tool now; optional `backlog_updates` sets backlog item statuses (queued/active/done) and optional `task_order` sets multi-task execution order after recon.",
+            "- Current phase in tracker: {}\n- Current task_order: {}\n- {}\n- Driver's latest reasoning/prose:\n{}\n- Driver's latest tool calls:\n{}\n- Latest tool results (previews):\n{}\n- Driver context: driver_context_tokens={} ({}) driver_max_context_tokens={} context_pct={}% ({} history messages, unfolded phase span {} messages).\n- Consecutive ask_driver streak: {ask_streak} (max 3 on same issue).\nCall `continue_work`, `ask_driver` or `direct` tool now; optional `backlog_updates` sets backlog item statuses (queued/active/done) and optional `task_order` sets multi-task execution order after recon.",
             inner.current_phase,
             if inner.current_task_order.is_empty() { "(not set)".to_string() } else { inner.current_task_order.join(" -> ") },
             format_backlog_snapshot(backlog),
@@ -1721,7 +1775,7 @@ impl NavWorkerRuntime {
                 let mut parsed: Option<(NavDecision, String, String, String)> = None;
                 for c in &out.tool_calls {
                     let name = c.get("name").and_then(Value::as_str).unwrap_or("");
-                    if name != "continue_work" && name != "direct" {
+                    if name != "continue_work" && name != "direct" && name != "ask_driver" {
                         continue;
                     }
                     let input = c.get("input").cloned().unwrap_or(Value::Null);
@@ -1730,7 +1784,33 @@ impl NavWorkerRuntime {
                     if ph.is_empty() {
                         ph = current_phase.clone();
                     }
-                    let dir = clean_directive(str_field(&input, "directive"));
+                    let dir = if intervened {
+                        clean_directive(str_field(&input, "directive"))
+                    } else {
+                        String::new()
+                    };
+                    let ask_question = if name == "ask_driver" {
+                        clean_directive(str_field(&input, "question"))
+                    } else {
+                        String::new()
+                    };
+                    let ask_options: Vec<String> = if name == "ask_driver" {
+                        input
+                            .get("options")
+                            .and_then(Value::as_array)
+                            .map(|arr| {
+                                arr.iter()
+                                    .filter_map(Value::as_str)
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .take(3)
+                                    .map(str::to_string)
+                                    .collect()
+                            })
+                            .unwrap_or_default()
+                    } else {
+                        Vec::new()
+                    };
                     let fs = str_field(&input, "fold_summary");
                     let sn = str_field(&input, "state_note");
                     let fa = input.get("finish_approved").and_then(Value::as_bool).unwrap_or(false);
@@ -1740,6 +1820,8 @@ impl NavWorkerRuntime {
                         "tool": name,
                         "phase": ph,
                         "directive": dir,
+                        "question": ask_question,
+                        "options": ask_options,
                         "folded": !fs.trim().is_empty(),
                         "reset": !r_next.trim().is_empty(),
                         "finish_approved": fa,
@@ -1750,6 +1832,8 @@ impl NavWorkerRuntime {
                             intervened,
                             phase: ph,
                             directive: dir,
+                            ask_question,
+                            ask_options,
                             fold_summary: fs,
                             finish_approved: fa,
                             reset_next_goal: r_next,
@@ -1778,6 +1862,8 @@ impl NavWorkerRuntime {
                         intervened: true,
                         phase: current_phase.clone(),
                         directive: fallback_dir.clone(),
+                        ask_question: String::new(),
+                        ask_options: Vec::new(),
                         fold_summary: String::new(),
                         finish_approved: false,
                         reset_next_goal: String::new(),
@@ -1794,6 +1880,8 @@ impl NavWorkerRuntime {
                     intervened: !finish_mode,
                     phase: current_phase,
                     directive: "Navigator temporarily unavailable. Continue toward the original goal using explore -> implement -> verify discipline.".to_string(),
+                    ask_question: String::new(),
+                    ask_options: Vec::new(),
                     fold_summary: String::new(),
                     finish_approved: false,
                     reset_next_goal: String::new(),
@@ -1806,7 +1894,13 @@ impl NavWorkerRuntime {
         };
 
         if self.tui {
-            if dec.intervened {
+            if !dec.ask_question.trim().is_empty() {
+                println!("\n[NAVIGATOR ASK_TOOL] {}", dec.ask_question);
+                for opt in &dec.ask_options {
+                    println!("  - {opt}");
+                }
+                println!();
+            } else if dec.intervened {
                 println!("\n[NAVIGATOR direct:{}] {}\n", dec.phase, dec.directive);
             } else {
                 println!("\n[NAVIGATOR continue_work]\n");
@@ -1825,6 +1919,11 @@ impl NavWorkerRuntime {
         if let Ok(mut ni) = self.nav_inner.lock() {
             if !new_state_note.trim().is_empty() {
                 ni.last_state_note = new_state_note;
+            }
+            if dec.ask_question.trim().is_empty() || !dec.reset_next_goal.trim().is_empty() {
+                ni.ask_streak = 0;
+            } else {
+                ni.ask_streak += 1;
             }
             ni.history.push(LlmMessage::assistant(assistant_record));
             let note_snapshot = ni.last_state_note.clone();
@@ -2032,8 +2131,15 @@ impl Agent for LlmAgent {
                 .inner
                 .lock()
                 .map_err(|_| AgentError::Llm("driver state lock poisoned".into()))?;
+            let ask_streak = self.nav_inner.lock().map(|ni| ni.ask_streak).unwrap_or(0);
             (
-                Self::build_navigator_obs(&inner, &nav_preview, self.max_context_tokens, &backlog_items_snapshot),
+                Self::build_navigator_obs(
+                    &inner,
+                    &nav_preview,
+                    self.max_context_tokens,
+                    &backlog_items_snapshot,
+                    ask_streak,
+                ),
                 inner.current_phase.clone(),
                 inner.original_goal.clone(),
             )
@@ -2218,6 +2324,20 @@ impl Agent for LlmAgent {
 mod tests {
     use super::*;
     use crate::types::{BlockMode, ParsedBlock};
+
+    #[test]
+    fn test_format_navigator_question_with_and_without_options() {
+        let plain = format_navigator_question("What evidence supports X?", &[]);
+        assert!(plain.contains("[Navigator question"));
+        assert!(plain.contains("What evidence supports X?"));
+        assert!(!plain.contains("Alternatives to compare"));
+
+        let opts = vec!["hypothesis A".to_string(), "hypothesis B".to_string()];
+        let with_opts = format_navigator_question("Why A over B?", &opts);
+        assert!(with_opts.contains("Why A over B?"));
+        assert!(with_opts.contains("you may also choose your own different one"));
+        assert!(with_opts.contains("\n- hypothesis A\n- hypothesis B"));
+    }
 
     #[test]
     fn test_check_edit_violations_no_edit_blocks() {
@@ -2550,12 +2670,35 @@ mod tests {
             intervened: !directive.is_empty(),
             phase: "implement".into(),
             directive: directive.to_string(),
+            ask_question: String::new(),
+            ask_options: Vec::new(),
             fold_summary: String::new(),
             finish_approved: approved,
             reset_next_goal: String::new(),
             backlog_updates: Vec::new(),
             task_order: Vec::new(),
         }
+    }
+
+    #[test]
+    fn test_apply_nav_decisions_applies_ask_driver_in_step_boundary() {
+        let mut inner = make_driver_inner_for_test();
+        let mut ask = sample_decision("", false);
+        ask.ask_question = "Why is this ordering better than prompt order?".to_string();
+        ask.ask_options = vec!["dependency order".to_string(), "size order".to_string()];
+        apply_nav_decisions_to_driver(&mut inner, &[ask]);
+        let last = inner.history.last().map(|m| m.text.as_str()).unwrap_or("");
+        assert!(last.contains("[Navigator question"));
+        assert!(last.contains("Why is this ordering better than prompt order?"));
+        assert!(last.contains("- dependency order"));
+        assert!(inner.last_directive.contains("Answered navigator question"));
+
+        let mut resetting = sample_decision("", false);
+        resetting.reset_next_goal = "next task".to_string();
+        resetting.ask_question = "Should not be delivered on reset".to_string();
+        let before_len = inner.history.len();
+        apply_nav_decisions_to_driver(&mut inner, &[resetting]);
+        assert_eq!(inner.history.len(), before_len);
     }
 
     #[test]
@@ -2598,13 +2741,13 @@ mod tests {
         assert!(!needs_hard_context_guard(90_000, 0));
 
         let mut inner = make_driver_inner_for_test();
-        let est_only = LlmAgent::build_navigator_obs(&inner, "preview", 1_000, &[]);
+        let est_only = LlmAgent::build_navigator_obs(&inner, "preview", 1_000, &[], 0);
         assert!(est_only.contains("(est)"));
         assert!(est_only.contains("driver_max_context_tokens=1000"));
         assert!(est_only.contains("context_pct="));
 
         inner.last_prompt_tokens = 250;
-        let real_obs = LlmAgent::build_navigator_obs(&inner, "preview", 1_000, &[]);
+        let real_obs = LlmAgent::build_navigator_obs(&inner, "preview", 1_000, &[], 0);
         assert!(real_obs.contains("driver_context_tokens=250 (real)"));
         assert!(real_obs.contains("driver_max_context_tokens=1000"));
         assert!(real_obs.contains("context_pct=25%"));
@@ -2653,6 +2796,8 @@ mod tests {
                 intervened: true,
                 phase: "verify".into(),
                 directive: "Check edge cases".into(),
+                ask_question: String::new(),
+                ask_options: Vec::new(),
                 fold_summary: "Summary: phase 1 done".into(),
                 finish_approved: false,
                 reset_next_goal: String::new(),
@@ -2663,6 +2808,8 @@ mod tests {
                 intervened: false,
                 phase: "verify".into(),
                 directive: String::new(),
+                ask_question: String::new(),
+                ask_options: Vec::new(),
                 fold_summary: String::new(),
                 finish_approved: false,
                 reset_next_goal: "next task".into(),
@@ -2719,6 +2866,8 @@ mod tests {
                         intervened: false,
                         phase: "implement".into(),
                         directive: String::new(),
+                        ask_question: String::new(),
+                        ask_options: Vec::new(),
                         fold_summary: String::new(),
                         finish_approved: false,
                         reset_next_goal: String::new(),
@@ -2884,7 +3033,7 @@ mod tests {
         assert_eq!(snap.lines().filter(|l| l.starts_with('#')).count(), 3);
 
         let inner = make_driver_inner_for_test();
-        let obs = LlmAgent::build_navigator_obs(&inner, "preview", 10_000, &items);
+        let obs = LlmAgent::build_navigator_obs(&inner, "preview", 10_000, &items, 0);
         assert!(obs.contains("#1 [done] Fix parser bug"));
         assert!(obs.contains("#2 [queued] Add tests"));
         assert!(obs.contains("#3 [active] Clean docs"));
@@ -2900,7 +3049,7 @@ mod tests {
             serde_json::to_value(&schema1).unwrap(),
             serde_json::to_value(&schema2).unwrap()
         );
-        assert_eq!(schema1.len(), 2);
+        assert_eq!(schema1.len(), 3);
         for tool in &schema1 {
             let val = serde_json::to_value(tool).unwrap();
             let props = val
@@ -3018,7 +3167,7 @@ mod tests {
     fn test_task_order_schema_static_and_navigator_prompt_policy() {
         let s1 = navigate_tool_schema();
         let s2 = navigate_tool_schema();
-        assert_eq!(s1.len(), 2);
+        assert_eq!(s1.len(), 3);
         assert_eq!(
             serde_json::to_value(&s1).unwrap(),
             serde_json::to_value(&s2).unwrap(),
@@ -3207,7 +3356,7 @@ mod tests {
         assert_eq!(inner.current_task_order.len(), 3);
 
         // Observations surface persistent current_task_order + backlog order to navigator.
-        let obs = LlmAgent::build_navigator_obs(&inner, "preview", 10_000, &backlog);
+        let obs = LlmAgent::build_navigator_obs(&inner, "preview", 10_000, &backlog, 2);
         assert!(obs.contains("Current task_order: Add usage struct -> #3 -> Implement async worker"));
         let pos_usage = obs.find("#2 [queued] Add usage struct").unwrap();
         let pos_handoff = obs.find("#3 [queued] Wire reset handoff").unwrap();
