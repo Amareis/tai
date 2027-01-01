@@ -98,9 +98,18 @@ What should I do next?
 
 Парсер (`src/response/mod.rs`) понимает heredoc-и внутри блоков — `<<'TAIDELIM'` защищает содержимое от ложных срабатываний на ` ``` `. `Write` и `Edit` блоки обязаны использовать heredoc. Есть `dashboard`-модификатор (например, `watch.dashboard:tree`).
 
-### Tool bridge (`src/agent/llm.rs`)
+### Tool bridge и CLM-цикл с фазовым навигатором (`src/agent/llm.rs`)
 
-При вызове драйвера `LlmAgent` передаёт модели нативные Anthropic-инструменты (`exec`, `watch`, `file`, `close`, `ask`, `write`, `edit`, `task_complete`) и превращает их `tool_use`-вызовы напрямую в `ParsedBlock`/`AgentResponse` (минуя heredoc для `write`/`edit`), потому что Kimi K3.x на coding-эндпоинте обрезает текстовый ответ на спец-токене нативного tool call, если `tools` не объявлены. Навигатор (`use_tools=false`) ходит обычным текстовым вызовом.
+Драйвер `LlmAgent` вызывает модель с нативными Anthropic-инструментами (`exec`, `watch`, `file`, `close`, `ask`, `write`, `edit`, `task_complete`) и превращает их `tool_use`-вызовы напрямую в `ParsedBlock`/`AgentResponse` (минуя heredoc для `write`/`edit`), потому что Kimi K3.x на coding-эндпоинте обрезает текстовый ответ на спец-токене нативного tool call, если `tools` не объявлены.
+
+Драйвер работает в **непрерывном агентском цикле**: `driver_history` (обычные assistant/user сообщения) хранится внутри `LlmAgent` между тиками и не собирается заново из окон. Исходная задача (`original_goal`) фиксируется на первом шаге и не затирается.
+
+Перед каждым ответом драйвера вызывается **навигатор-директор фаз** (модель задаётся `TAI_NAVIGATOR_MODEL`, по умолчанию модель драйвера; рекомендуется `k3.1-pro`), который возвращает структурированный вызов инструмента `navigate`:
+- `phase`: `explore` / `plan` / `implement` / `verify` — стратегия («сначала изучи файлы и тесты → теперь правь → теперь проверь все пункты и чистоту артефактов»);
+- `directive`: конкретное указание на ближайший шаг;
+- `fold_summary`: структурированный итог завершённого эпизода (`Summary, Evidence, Artifacts, Side effects, Open issues, Lessons`) — система склеивает (`apply_fold`) спан текущей фазы в `driver_history` в один узел, оставляя последние результаты сырыми (CLM-подход).
+
+`task_complete` запрещён вместе с другими командами: `defer_bundled_complete` сбрасывает `complete`, если есть сегменты, — команды сначала исполняются, результат виден драйверу на следующем тике.
 
 ## Структура проекта
 

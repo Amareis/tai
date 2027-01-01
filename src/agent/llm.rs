@@ -12,15 +12,39 @@ use futures_util::stream::StreamExt;
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::fmt::Write;
+use std::sync::Mutex;
 use tracing::{error, info, warn};
 
-const TOOL_SYSTEM_NOTE: &str = "\
-## Tool calling mode (mandatory)
-Use the provided tools (`exec`, `watch`, `file`, `close`, `ask`, `write`, `edit`, `task_complete`) to act.
-Do NOT write markdown code blocks or heredocs — call the tools directly. You may write brief prose explaining your actions.
-Project files are under `work/` (symlink to the project root): use paths like `work/src/main.rs` for `file`, `write`, `edit` and `cd work && ...` for shell commands.
-Before calling `edit` on a path, make sure you have viewed it with `file` (or just wrote it) in an earlier tick and pass exact `search` text that appears once.
-Only call `task_complete` when the task is fully done and verified by results seen in previous ticks.";
+const MAX_RETRIES: usize = 3;
+const MAX_WINDOW_CHARS: usize = 30_000;
+
+const DRIVER_SYSTEM_PROMPT: &str = "\
+You are `tai`, a terminal coding agent. You run in a continuous multi-turn tool-calling loop with persistent history (your memory between turns is preserved automatically).
+Act through the provided tools (`exec`, `watch`, `file`, `close`, `ask`, `write`, `edit`, `task_complete`). Do NOT write markdown code blocks or heredocs for commands — call the tools directly. Brief prose before tool calls is fine.
+
+Rules:
+1. No speculation: never describe results you have not seen in tool outputs. Tool results arrive in a following user message after commands execute.
+2. Project workspace is symlinked at `work/` relative to your shell cwd. Use paths like `work/src/main.rs` for `file`, `write`, `edit` and `cd work && ...` for shell commands.
+3. Parallelize independent work: issue multiple `exec` calls in the same response for independent checks (e.g. tests and linters).
+4. You do NOT need to manage or `close` windows to save context — the navigator manages context and phase folding. `close` is optional cleanup only.
+5. A phase navigator periodically sends you directives formatted as `[Navigator | phase: ...]`. Follow its phase guidance (explore -> implement -> verify), while owning technical execution details.
+6. Before calling `edit` on a path, view it first with `file` (or have written it recently) and pass exact `search` text appearing once. For multi-file or large changes `write` or shell scripts are also fine.
+7. Call `task_complete` ONLY as a standalone response after verification results have been seen (never together with other commands or edits). Never mark complete with unverified claims or leftover test artifacts in the project.";
+
+const NAVIGATOR_SYSTEM_PROMPT: &str = "\
+You are the navigator — a senior pair-programming director steering a driver agent that executes shell/file tools.
+Your job is strategic guidance and context hygiene (CLM scoped-task folding), not writing the code yourself.
+
+Drive the driver through clear phases:
+- `explore`: understand the task and codebase. Push the driver to locate and read the relevant files, inspect environment/tools, and run existing tests/commands to establish a baseline. Do not rush into edits before enough is known.
+- `plan` (optional, for complex tasks): form a concrete step plan grounded in findings.
+- `implement`: instruct the driver to make the required changes cleanly (point to exact files/behaviors discovered, and remind to clean up temporary files/artifacts).
+- `verify`: after changes are made, instruct the driver to run tests and verify EVERY requirement from the original task and constraints (including exact paths, no leftover binaries/temp files, clean state). If driver tried to finish early or unverified, redirect to `verify`.
+
+Context folding (`fold_summary`):
+When a phase or meaningful episode is complete and its raw tool logs are no longer needed verbatim, pass `fold_summary`: a compact, information-dense structured memory of that span (Summary, Evidence, Artifacts, Side effects, Assumptions, Open issues, Lessons). The system folds that span of driver history into this node while keeping the latest tool results raw. Omit/leave empty `fold_summary` when the current phase span is still actively needed verbatim.
+
+Always respond by calling the `navigate` tool exactly once. Keep `directive` concrete and concise (2-6 sentences).";
 
 struct LlmCallOutput {
     text: String,
@@ -34,6 +58,55 @@ struct PendingTool {
     initial: Value,
 }
 
+struct DriverInner {
+    initialized: bool,
+    original_goal: String,
+    history: Vec<LlmMessage>,
+    phase_start: usize,
+    current_phase: String,
+    last_directive: String,
+    last_driver_prose: String,
+    last_driver_actions: String,
+    pending_windows: Vec<String>,
+}
+
+pub struct LlmAgent {
+    model: String,
+    navigator_model: String,
+    client: Client,
+    max_tokens: i64,
+    nav_max_tokens: i64,
+    pub tui: bool,
+    inner: Mutex<DriverInner>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LlmRole {
+    System,
+    User,
+    Assistant,
+}
+
+#[derive(Clone)]
+struct LlmMessage {
+    role: LlmRole,
+    text: String,
+}
+
+impl LlmMessage {
+    fn system(text: impl Into<String>) -> Self {
+        Self { role: LlmRole::System, text: text.into() }
+    }
+
+    fn user(text: impl Into<String>) -> Self {
+        Self { role: LlmRole::User, text: text.into() }
+    }
+
+    fn assistant(text: impl Into<String>) -> Self {
+        Self { role: LlmRole::Assistant, text: text.into() }
+    }
+}
+
 fn tool_def(name: &str, description: &str, properties: Value, required: &[&str]) -> ToolUnion {
     let schema = ToolInputSchema::new()
         .properties(properties)
@@ -45,31 +118,31 @@ fn tools_schema() -> Vec<ToolUnion> {
     vec![
         tool_def(
             "exec",
-            "Run a shell command ONCE in the session workspace; its output is cached and shown next tick. Title identifies the window.",
+            "Run a shell command ONCE; its output returns in the next user message. Title identifies the window/output.",
             json!({"title": {"type": "string"}, "command": {"type": "string", "description": "Shell command, e.g. cd work && cargo test"}}),
             &["title", "command"],
         ),
         tool_def(
             "watch",
-            "Run a shell command every tick in window `title` (use for live status or repeated checks).",
+            "Run a shell command repeatedly in window `title` (for monitoring).",
             json!({"title": {"type": "string"}, "command": {"type": "string"}}),
             &["title", "command"],
         ),
         tool_def(
             "file",
-            "Open a file window: show file content with line numbers every tick (path like work/src/main.rs). Required before `edit`.",
+            "View file content at `path` (path like work/src/main.rs).",
             json!({"path": {"type": "string"}}),
             &["path"],
         ),
         tool_def(
             "close",
-            "Close a window by title to remove it from context.",
+            "Optional cleanup: close a window by title (not needed for context management).",
             json!({"title": {"type": "string"}}),
             &["title"],
         ),
         tool_def(
             "ask",
-            "Ask the user a question and receive the answer on the next tick.",
+            "Ask the user a question and receive the answer on the next turn.",
             json!({"title": {"type": "string"}, "question": {"type": "string"}}),
             &["title", "question"],
         ),
@@ -81,25 +154,95 @@ fn tools_schema() -> Vec<ToolUnion> {
         ),
         tool_def(
             "edit",
-            "Replace exact `search` text with `replace` in file `path`. `search` must appear exactly once in the file view. To delete lines set `replace` to empty string.",
+            "Replace exact `search` text with `replace` in file `path`. `search` must appear exactly once in file content. To delete lines set `replace` to empty string.",
             json!({"path": {"type": "string"}, "search": {"type": "string"}, "replace": {"type": "string"}}),
             &["path", "search", "replace"],
         ),
         tool_def(
             "task_complete",
-            "Finish the session immediately with a final result summary. Call ONLY when the task is fully completed and verified.",
+            "Finish the session with a final result summary. Call ALONE (no other tool calls in the same response) and ONLY after verification results are seen.",
             json!({"summary": {"type": "string"}}),
             &["summary"],
         ),
     ]
 }
 
+fn navigate_tool_schema() -> Vec<ToolUnion> {
+    vec![tool_def(
+        "navigate",
+        "Provide phase directive and optional CLM fold summary to the driver.",
+        json!({
+            "phase": {"type": "string", "enum": ["explore", "plan", "implement", "verify"]},
+            "directive": {"type": "string", "description": "Concrete instruction for the driver's next actions (2-6 sentences)."},
+            "fold_summary": {"type": "string", "description": "Optional structured fold result for the completed phase span (Summary, Evidence, Artifacts, Side effects, Open issues, Lessons). Omit when span should stay raw."}
+        }),
+        &["phase", "directive"],
+    )]
+}
+
+#[must_use]
 fn str_field(input: &Value, key: &str) -> String {
     input
         .get(key)
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_string()
+}
+
+#[must_use]
+fn truncate_chars(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        return text.to_string();
+    }
+    let mut s: String = text.chars().take(max_chars).collect();
+    s.push_str("\n...[truncated]...");
+    s
+}
+
+#[must_use]
+fn merge_consecutive_roles(messages: &[LlmMessage]) -> Vec<LlmMessage> {
+    let mut out: Vec<LlmMessage> = Vec::with_capacity(messages.len());
+    for m in messages {
+        if let Some(last) = out.last_mut()
+            && last.role == m.role
+        {
+            last.text.push_str("\n\n");
+            last.text.push_str(&m.text);
+        } else {
+            out.push(m.clone());
+        }
+    }
+    out
+}
+
+/// Folds `[phase_start .. len-1]` into one structured memory node, keeping the last
+/// message (fresh tool results) raw. Returns the new phase_start index.
+#[must_use]
+fn apply_fold(history: &mut Vec<LlmMessage>, phase_start: usize, summary: &str) -> usize {
+    if summary.trim().is_empty() || history.len() <= phase_start.saturating_add(1) {
+        return phase_start;
+    }
+    let keep_last_idx = history.len() - 1;
+    if keep_last_idx <= phase_start || phase_start >= history.len() {
+        return phase_start;
+    }
+    let node = LlmMessage::user(format!(
+        "[Folded phase span — structured result memory]\n{}",
+        summary.trim()
+    ));
+    history.splice(phase_start..keep_last_idx, [node]);
+    phase_start + 1
+}
+
+/// Forbids completing in the same response as executable commands: commands run first,
+/// and the agent can call task_complete alone on the next turn after seeing results.
+#[must_use]
+fn defer_bundled_complete(resp: &mut AgentResponse) -> bool {
+    if resp.complete && !resp.segments.is_empty() {
+        resp.complete = false;
+        return true;
+    }
+    false
 }
 
 fn assistant_history_text(out: &LlmCallOutput) -> String {
@@ -110,9 +253,10 @@ fn assistant_history_text(out: &LlmCallOutput) -> String {
         .tool_calls
         .iter()
         .filter_map(|c| {
-            c.get("name")
-                .and_then(Value::as_str)
-                .map(|n| format!("{n}({})", c.get("input").map_or_else(|| "{}".into(), ToString::to_string)))
+            c.get("name").and_then(Value::as_str).map(|n| {
+                let inp = c.get("input").map_or_else(|| "{}".into(), ToString::to_string);
+                format!("{n}({})", truncate_chars(&inp, 200))
+            })
         })
         .collect();
     if calls.is_empty() {
@@ -184,40 +328,6 @@ fn response_from_tools(out: LlmCallOutput) -> AgentResponse {
     resp
 }
 
-pub struct LlmAgent {
-    model: String,
-    client: Client,
-    max_tokens: i64,
-    pub tui: bool,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum LlmRole {
-    System,
-    User,
-    Assistant,
-}
-
-#[derive(Clone)]
-struct LlmMessage {
-    role: LlmRole,
-    text: String,
-}
-
-impl LlmMessage {
-    fn system(text: impl Into<String>) -> Self {
-        Self { role: LlmRole::System, text: text.into() }
-    }
-
-    fn user(text: impl Into<String>) -> Self {
-        Self { role: LlmRole::User, text: text.into() }
-    }
-
-    fn assistant(text: impl Into<String>) -> Self {
-        Self { role: LlmRole::Assistant, text: text.into() }
-    }
-}
-
 fn check_edit_violations(
     segments: &[ParsedBlock],
     outputs: &std::collections::HashMap<String, crate::backend::CmdOutput>,
@@ -271,184 +381,95 @@ impl LlmAgent {
             .ok()
             .and_then(|v| v.parse::<i64>().ok())
             .unwrap_or(16_384);
+        let nav_max_tokens = std::env::var("TAI_NAV_MAX_TOKENS")
+            .ok()
+            .and_then(|v| v.parse::<i64>().ok())
+            .unwrap_or(8_192);
+        let navigator_model = std::env::var("TAI_NAVIGATOR_MODEL").unwrap_or_else(|_| model.clone());
         Ok(Self {
             model,
+            navigator_model,
             client,
             max_tokens,
+            nav_max_tokens,
             tui: false,
+            inner: Mutex::new(DriverInner {
+                initialized: false,
+                original_goal: String::new(),
+                history: Vec::new(),
+                phase_start: 0,
+                current_phase: "explore".into(),
+                last_directive: String::new(),
+                last_driver_prose: String::new(),
+                last_driver_actions: String::new(),
+                pending_windows: Vec::new(),
+            }),
         })
     }
-}
 
-const MAX_RETRIES: usize = 3;
-
-#[async_trait]
-impl Agent for LlmAgent {
-    #[allow(clippy::too_many_lines)]
-    async fn step(&self, state: &State) -> Result<AgentResponse, AgentError> {
-        let messages = state_to_messages(state);
-        let out = self.call_llm(&messages, true).await?;
-        let assistant_hist = assistant_history_text(&out);
-
-        let mut resp = response_from_tools(out);
-        info!(
-            "llm step: parsed {} segments (tool bridge), complete={}, task {} bytes",
-            resp.segments.len(),
-            resp.complete,
-            resp.task.len()
-        );
-        let mut re_messages = messages;
-        re_messages.push(LlmMessage::assistant(assistant_hist));
-
-        for attempt in 1..=MAX_RETRIES {
-            let edit_violations = check_edit_violations(&resp.segments, &state.outputs);
-            let has_heredoc_violations = !resp.heredoc_violations.is_empty();
-            let has_edit_violations =
-                !edit_violations.is_empty() || !resp.edit_parse_errors.is_empty();
-
-            if !has_heredoc_violations && !has_edit_violations {
-                break;
-            }
-
-            let mut complaint = String::new();
-            if has_heredoc_violations {
-                complaint.push_str(
-                    "Write and edit blocks MUST use heredoc syntax: \
-                     the content must start with <<'TAIDELIM' and end with TAIDELIM on its own line. \
-                     Violations: ",
+    fn render_results_message(state: &State, windows: &[String]) -> String {
+        if windows.is_empty() {
+            return "No command windows were executed in the previous turn. Use the provided tools to act.".to_string();
+        }
+        let mut body = String::from("Tool results from executed commands:\n");
+        for w in windows {
+            if let Some(out) = state.outputs.get(w) {
+                let _ = writeln!(
+                    body,
+                    "\n### [{w}]\n{}\nexit {}",
+                    truncate_chars(&out.stdout, MAX_WINDOW_CHARS),
+                    out.exit_code
                 );
-                complaint.push_str(&resp.heredoc_violations.join(", "));
-                complaint.push_str(". ");
-            }
-            if has_edit_violations {
-                complaint.push_str(
-                    "Edit block line references do not match the current file output, \
-                     or edit commands could not be parsed. \
-                     Each line reference must exactly match a line from the file view output. \
-                     Violations: ",
-                );
-                let mut all: Vec<String> = resp.edit_parse_errors.clone();
-                all.extend(edit_violations);
-                complaint.push_str(&all.join(", "));
-                complaint.push_str(". ");
-            }
-            complaint.push_str("Call `edit` or `write` tools again with corrected parameters. Fix the violating edits.");
-            re_messages.push(LlmMessage::user(complaint.as_str()));
-
-            let re_out = self.call_llm(&re_messages, true).await?;
-            let re_hist = assistant_history_text(&re_out);
-            let re_resp = response_from_tools(re_out);
-
-            info!(
-                "llm step: re-prompt attempt {}/{}, parsed {} segments",
-                attempt,
-                MAX_RETRIES,
-                re_resp.segments.len()
-            );
-
-            if !re_resp.task.is_empty() {
-                resp.task = re_resp.task;
-            }
-
-            // Collect windows that still have parse/heredoc errors in the re-response
-            let bad_re_windows: std::collections::HashSet<String> = re_resp
-                .heredoc_violations
-                .iter()
-                .chain(&re_resp.edit_parse_errors)
-                .filter_map(|e| {
-                    // e.g. "write:readme.md — ..." or "edit:src/main.rs — ..."
-                    let prefix = e.split_once(" — ")?.0;
-                    let (_, window) = prefix.split_once(':')?;
-                    Some(window.to_string())
-                })
-                .collect();
-
-            // Remove original segments for windows addressed by the re-response
-            let re_windows: std::collections::HashSet<String> =
-                re_resp.segments.iter().map(|s| s.window.clone()).collect();
-            resp.segments.retain(|s| !re_windows.contains(&s.window));
-
-            // Add clean segments from the re-response
-            resp.segments.extend(
-                re_resp
-                    .segments
-                    .into_iter()
-                    .filter(|s| !bad_re_windows.contains(&s.window)),
-            );
-
-            // Update violations for next check
-            resp.heredoc_violations = re_resp.heredoc_violations;
-            resp.edit_parse_errors = re_resp.edit_parse_errors;
-
-            re_messages.push(LlmMessage::assistant(re_hist));
-        }
-
-        // Final validation after all retries
-        let final_edit_violations = check_edit_violations(&resp.segments, &state.outputs);
-        let final_has_heredoc = !resp.heredoc_violations.is_empty();
-        let final_has_edit =
-            !final_edit_violations.is_empty() || !resp.edit_parse_errors.is_empty();
-
-        if final_has_heredoc || final_has_edit {
-            let mut all_violations: Vec<String> = Vec::new();
-            all_violations.extend(resp.heredoc_violations);
-            all_violations.extend(resp.edit_parse_errors);
-            all_violations.extend(final_edit_violations);
-            return Err(AgentError::InvalidResponse(all_violations));
-        }
-
-        if !resp.complete {
-            info!("llm step: generating task summary...");
-            let task_messages = build_task_messages(state, &resp);
-            match self.call_llm(&task_messages, false).await {
-                Ok(task_out) => {
-                    info!(
-                        "llm step: task summary generated ({} bytes)",
-                        task_out.text.len()
-                    );
-                    resp.task = task_out.text.trim().to_string();
-                }
-                Err(e) => {
-                    warn!("failed to generate task summary: {e}");
-                }
+            } else {
+                let _ = writeln!(body, "\n### [{w}]\n(closed or produced no cached output)");
             }
         }
-
-        Ok(resp)
+        body
     }
-}
 
-impl LlmAgent {
+    fn build_navigator_prompt(inner: &DriverInner, nav_preview: &str) -> String {
+        let est_tokens: usize = inner.history.iter().map(|m| m.text.len()).sum::<usize>() / 4;
+        let span_msgs = inner.history.len().saturating_sub(inner.phase_start);
+        format!(
+            "## Original task (immutable goal)\n{}\n\n## Current state\nPhase: {}\nLast navigator directive: {}\n\n## Driver's previous reasoning/prose\n{}\n\n## Driver's previous actions (tools)\n{}\n\n## Latest tool results (previews)\n{}\n\n## Driver context budget\nDriver history: {} messages (~{} tokens est.), current unfolded phase span: {} messages.\n\nDecide next phase/directive (and fold_summary if closing a completed span). Call `navigate` tool now.",
+            inner.original_goal,
+            inner.current_phase,
+            inner.last_directive,
+            truncate_chars(&inner.last_driver_prose, 2_000),
+            truncate_chars(&inner.last_driver_actions, 3_000),
+            truncate_chars(nav_preview, 6_000),
+            inner.history.len(),
+            est_tokens,
+            span_msgs,
+        )
+    }
+
     async fn call_llm(
         &self,
+        model: &str,
         messages: &[LlmMessage],
-        use_tools: bool,
+        tools: Vec<ToolUnion>,
+        max_tokens: i64,
     ) -> Result<LlmCallOutput, AgentError> {
-        info!("llm: building request for model '{}' (tools={})", self.model, use_tools);
+        info!("llm: building request for model '{}'", model);
 
+        let merged = merge_consecutive_roles(messages);
         let mut systems: Vec<String> = Vec::new();
         let mut turn_messages: Vec<MessageParam> = Vec::new();
-        for m in messages {
+        for m in &merged {
             match m.role {
                 LlmRole::System => systems.push(m.text.clone()),
                 LlmRole::User => turn_messages.push(MessageParam::user(m.text.clone())),
                 LlmRole::Assistant => turn_messages.push(MessageParam::assistant(m.text.clone())),
             }
         }
-        if use_tools {
-            systems.push(TOOL_SYSTEM_NOTE.to_string());
-        }
 
-        let mut params = MessageCreateParams::new(
-            self.model.as_str(),
-            turn_messages,
-            self.max_tokens,
-        );
+        let mut params = MessageCreateParams::new(model, turn_messages, max_tokens);
         if !systems.is_empty() {
             params = params.system(systems.join("\n\n"));
         }
-        if use_tools {
-            params = params.tools(tools_schema());
+        if !tools.is_empty() {
+            params = params.tools(tools);
         }
 
         info!("llm: creating stream...");
@@ -557,187 +578,251 @@ impl LlmAgent {
             tool_calls,
         })
     }
-}
 
-#[must_use]
-fn state_to_messages(state: &State) -> Vec<LlmMessage> {
-    let mut ms: Vec<LlmMessage> = vec![LlmMessage::system(state.system.clone())];
-
-    let (regular, dashboard): (Vec<_>, Vec<_>) = state.segments.iter().partition(|s| !s.dashboard);
-
-    for segment in regular {
-        let agent_text = crate::response::serialize_blocks(std::slice::from_ref(segment));
-        if !agent_text.trim().is_empty() {
-            ms.push(LlmMessage::assistant(agent_text));
-        }
-        ms.push(build_user_window_message(segment, state));
-    }
-
-    for segment in dashboard {
-        let agent_text = crate::response::serialize_blocks(std::slice::from_ref(segment));
-        if !agent_text.trim().is_empty() {
-            ms.push(LlmMessage::assistant(agent_text));
-        }
-        ms.push(build_user_window_message(segment, state));
-    }
-
-    let mut body = String::new();
-    if !state.task.is_empty() {
-        body.push_str("## Task\n");
-        body.push_str(&state.task);
-        body.push_str("\n\n");
-    }
-    body.push_str(&render_window_summary(state));
-    body.push_str("\n\n");
-    body.push_str(&state.instructions);
-
-    ms.push(LlmMessage::user(body));
-    ms
-}
-
-fn build_user_window_message(segment: &ParsedBlock, state: &State) -> LlmMessage {
-    let mut text = String::new();
-    writeln!(text, "## [{}]", segment.window).ok();
-    if let Some(output) = state.outputs.get(&segment.window) {
-        if !output.stdout.is_empty() {
-            write!(text, "{}", output.stdout).ok();
-            if !output.stdout.ends_with('\n') {
-                writeln!(text).ok();
+    async fn run_navigator(
+        &self,
+        prompt: String,
+        current_phase: &str,
+        tui: bool,
+    ) -> (String, String, String) {
+        let messages = vec![
+            LlmMessage::system(NAVIGATOR_SYSTEM_PROMPT),
+            LlmMessage::user(prompt),
+        ];
+        match self
+            .call_llm(
+                &self.navigator_model,
+                &messages,
+                navigate_tool_schema(),
+                self.nav_max_tokens,
+            )
+            .await
+        {
+            Ok(out) => {
+                for c in &out.tool_calls {
+                    if c.get("name").and_then(Value::as_str) == Some("navigate") {
+                        let input = c.get("input").cloned().unwrap_or(Value::Null);
+                        let mut phase = str_field(&input, "phase");
+                        if phase.is_empty() {
+                            phase = current_phase.to_string();
+                        }
+                        let mut directive = str_field(&input, "directive");
+                        if directive.trim().is_empty() {
+                            directive = "Continue progressing toward the original goal.".to_string();
+                        }
+                        let fold_summary = str_field(&input, "fold_summary");
+                        if tui {
+                            println!("\n[NAVIGATOR {}] {}\n", phase, directive);
+                            if !fold_summary.trim().is_empty() {
+                                println!("[NAVIGATOR FOLD {} bytes]\n", fold_summary.len());
+                            }
+                        }
+                        return (phase, directive, fold_summary);
+                    }
+                }
+                let directive = if out.text.trim().is_empty() {
+                    "Continue progressing toward the original goal.".to_string()
+                } else {
+                    truncate_chars(out.text.trim(), 1_500)
+                };
+                (current_phase.to_string(), directive, String::new())
+            }
+            Err(e) => {
+                warn!("navigator call failed: {e}; using fallback directive");
+                (
+                    current_phase.to_string(),
+                    "Navigator temporarily unavailable. Continue toward the original goal using normal explore -> implement -> verify discipline.".to_string(),
+                    String::new(),
+                )
             }
         }
-        write!(text, "exit {}\n\n", output.exit_code).ok();
-    } else {
-        writeln!(text, "UNKNOWN OUTPUT\n").ok();
     }
-    LlmMessage::user(text)
 }
 
-fn estimate_tokens(text: &str) -> usize {
-    text.len().div_ceil(4)
-}
+#[async_trait]
+impl Agent for LlmAgent {
+    async fn step(&self, state: &State) -> Result<AgentResponse, AgentError> {
+        let (nav_prompt, current_phase_for_nav) = {
+            let mut inner = self
+                .inner
+                .lock()
+                .map_err(|_| AgentError::Llm("driver state lock poisoned".into()))?;
 
-fn render_window_summary(state: &State) -> String {
-    let mut body = String::from("== Windows ==\n");
-    let mut total_tokens: usize = estimate_tokens(&state.system);
-    total_tokens += estimate_tokens(&state.instructions);
-    if !state.task.is_empty() {
-        total_tokens += estimate_tokens(&state.task);
-    }
+            let nav_preview = if !inner.initialized {
+                inner.original_goal = if state.task.trim().is_empty() {
+                    "Complete the task in the workspace.".to_string()
+                } else {
+                    state.task.clone()
+                };
+                let mut init_body = format!("Original task:\n{}\n", inner.original_goal);
+                if !state.outputs.is_empty() {
+                    init_body.push_str("\nInitial workspace observations:\n");
+                    for seg in &state.segments {
+                        if let Some(out) = state.outputs.get(&seg.window) {
+                            let _ = writeln!(
+                                init_body,
+                                "\n[{}] (exit {})\n{}",
+                                seg.window,
+                                out.exit_code,
+                                truncate_chars(&out.stdout, 10_000)
+                            );
+                        }
+                    }
+                }
+                inner.history = vec![
+                    LlmMessage::system(DRIVER_SYSTEM_PROMPT),
+                    LlmMessage::user(init_body.clone()),
+                ];
+                inner.phase_start = inner.history.len();
+                inner.initialized = true;
+                inner.pending_windows.clear();
+                init_body
+            } else {
+                let mut uniq_windows: Vec<String> = Vec::new();
+                for w in &inner.pending_windows {
+                    if !uniq_windows.contains(w) {
+                        uniq_windows.push(w.clone());
+                    }
+                }
+                let results_msg = Self::render_results_message(state, &uniq_windows);
+                inner.history.push(LlmMessage::user(results_msg.clone()));
+                inner.pending_windows.clear();
+                results_msg
+            };
 
-    for segment in &state.segments {
-        if let Some(output) = state.outputs.get(&segment.window) {
-            let tokens = estimate_tokens(&output.stdout);
-            total_tokens += tokens;
-            let is_dashboard = segment.dashboard;
-            let tag = if is_dashboard { "dashboard" } else { "active" };
-            Write::write_fmt(
-                &mut body,
-                format_args!("{}: ~{} tok ({})\n", segment.window, tokens, tag),
+            let nav_prompt = Self::build_navigator_prompt(&inner, &nav_preview);
+            (nav_prompt, inner.current_phase.clone())
+        };
+
+        let (phase, directive, fold_summary) = self
+            .run_navigator(nav_prompt, &current_phase_for_nav, self.tui)
+            .await;
+
+        let (driver_messages, original_goal, phase_for_status, directive_for_status) = {
+            let mut inner = self
+                .inner
+                .lock()
+                .map_err(|_| AgentError::Llm("driver state lock poisoned".into()))?;
+            let old_start = inner.phase_start;
+            let new_start = apply_fold(&mut inner.history, old_start, &fold_summary);
+            inner.phase_start = new_start;
+            inner.current_phase = phase;
+            inner.last_directive = directive.clone();
+            let cur_phase = inner.current_phase.clone();
+            inner.history.push(LlmMessage::user(format!(
+                "[Navigator | phase: {cur_phase}]\n{directive}"
+            )));
+            (
+                inner.history.clone(),
+                inner.original_goal.clone(),
+                inner.current_phase.clone(),
+                directive.clone(),
             )
-            .ok();
-        }
-    }
+        };
 
-    Write::write_fmt(
-        &mut body,
-        format_args!(
-            "\n== Context: ~{total_tokens} tokens | Tick #{} ==",
-            state.tick_n
-        ),
-    )
-    .ok();
-    body
-}
+        let mut messages = driver_messages;
+        let out = self
+            .call_llm(&self.model, &messages, tools_schema(), self.max_tokens)
+            .await?;
+        let assistant_hist = assistant_history_text(&out);
+        let mut last_prose_for_nav = out.text.clone();
+        last_prose_for_nav.push_str("\n");
+        last_prose_for_nav.push_str(&truncate_chars(&out.reasoning, 1_200));
 
-#[must_use]
-fn build_task_messages(state: &State, resp: &AgentResponse) -> Vec<LlmMessage> {
-    let mut context = String::new();
+        let mut resp = response_from_tools(out);
+        info!(
+            "llm step: driver produced {} segments (tool bridge), complete={}, task {} bytes",
+            resp.segments.len(),
+            resp.complete,
+            resp.task.len()
+        );
 
-    if !state.outputs.is_empty() {
-        let _ = writeln!(context, "## Known results from previous ticks");
-        for (key, out) in &state.outputs {
-            let status = if out.exit_code == 0 { "OK" } else { "FAIL" };
-            let preview: String = out.stdout.chars().take(80).collect();
-            let _ = writeln!(
-                context,
-                "- {}: exit {} ({}, {} chars) — {}",
-                key,
-                out.exit_code,
-                status,
-                out.stdout.len(),
-                preview
+        messages.push(LlmMessage::assistant(assistant_hist.clone()));
+
+        for _attempt in 1..=MAX_RETRIES {
+            let edit_violations = check_edit_violations(&resp.segments, &state.outputs);
+            let has_heredoc_violations = !resp.heredoc_violations.is_empty();
+            let has_edit_violations =
+                !edit_violations.is_empty() || !resp.edit_parse_errors.is_empty();
+
+            if !has_heredoc_violations && !has_edit_violations {
+                break;
+            }
+
+            let mut all: Vec<String> = resp.edit_parse_errors.clone();
+            all.extend(edit_violations);
+            let complaint = format!(
+                "Edit commands were rejected by validation (view file content before edit, search must match exactly once). Violations: {}. Re-issue corrected `edit` or `write` tool calls (other tool calls allowed).",
+                all.join("; ")
             );
+            messages.push(LlmMessage::user(complaint));
+
+            let re_out = self
+                .call_llm(&self.model, &messages, tools_schema(), self.max_tokens)
+                .await?;
+            let re_hist = assistant_history_text(&re_out);
+            let re_resp = response_from_tools(re_out);
+
+            if !re_resp.task.is_empty() {
+                resp.task = re_resp.task;
+            }
+            if !re_resp.segments.is_empty() {
+                resp.segments = re_resp.segments;
+            }
+            resp.heredoc_violations = re_resp.heredoc_violations;
+            resp.edit_parse_errors = re_resp.edit_parse_errors;
+            if defer_bundled_complete(&mut resp) {
+                resp.complete = false;
+            }
+            messages.push(LlmMessage::assistant(re_hist));
         }
-        let _ = writeln!(context);
+
+        let final_edit_violations = check_edit_violations(&resp.segments, &state.outputs);
+        let final_has_edit =
+            !resp.heredoc_violations.is_empty()
+                || !resp.edit_parse_errors.is_empty()
+                || !final_edit_violations.is_empty();
+
+        if defer_bundled_complete(&mut resp) {
+            info!("llm step: deferred bundled task_complete to next turn");
+        }
+
+        if final_has_edit {
+            let mut all_violations: Vec<String> = Vec::new();
+            all_violations.extend(resp.heredoc_violations.clone());
+            all_violations.extend(resp.edit_parse_errors.clone());
+            all_violations.extend(final_edit_violations);
+            warn!("llm step: edit violations persisted after retries: {:?}", all_violations);
+            // Не роняем весь цикл на одном кривом edit: применяем остальные сегменты,
+            // а драйвер получит ошибку edit в output на следующем тике.
+            resp.heredoc_violations.clear();
+            resp.edit_parse_errors.clear();
+        }
+
+        let pending_windows: Vec<String> =
+            resp.segments.iter().map(|s| s.window.clone()).collect();
+
+        if !resp.complete {
+            resp.task = format!(
+                "Phase: {phase_for_status}\nDirective: {directive_for_status}\nOriginal goal: {original_goal}"
+            );
+        } else if resp.task.trim().is_empty() {
+            resp.task = format!("Completed original goal: {original_goal}");
+        }
+
+        {
+            let mut inner = self
+                .inner
+                .lock()
+                .map_err(|_| AgentError::Llm("driver state lock poisoned".into()))?;
+            inner.pending_windows = pending_windows;
+            inner.last_driver_prose = truncate_chars(&last_prose_for_nav, 2_000);
+            inner.last_driver_actions = assistant_hist.clone();
+            inner.history.push(LlmMessage::assistant(assistant_hist));
+        }
+
+        Ok(resp)
     }
-
-    if !state.task.is_empty() {
-        let _ = writeln!(
-            context,
-            "## Previous task (for context only)\n{}\n",
-            state.task
-        );
-    }
-
-    if !resp.reasoning.is_empty() {
-        let _ = writeln!(
-            context,
-            "## Agent reasoning this tick\n{}\n",
-            resp.reasoning
-        );
-    }
-
-    if !resp.segments.is_empty() {
-        let _ = writeln!(
-            context,
-            "## Agent's full raw response (prose + commands)\n``````markdown\n{}\n``````\n",
-            crate::response::serialize_blocks(&resp.segments)
-        );
-    }
-
-    let prompt = r#"You are the navigator in a pair programming session with an AI agent (the driver). The driver has zero memory between ticks and relies entirely on your task note.
-
-The driver operates in ticks:
-1. Wakes up with ZERO memory. Sees only your task note + current system state.
-2. Reasons and decides what to do.
-3. Sends commands.
-4. Commands execute. Results appear on the NEXT tick.
-5. You see the driver's full response (prose + commands) and known results.
-
-Your job: write the task/status note that the driver will see at step 1 of the next tick.
-
-Format (use ALL sections):
-Goal: [original goal from Previous task — preserve exactly]
-Plan:
-[x] completed subtask
-[ ] pending subtask
-[ ] pending subtask
-Log: [last 3-5 actions across ticks; collapse older ones into summaries like "Ticks 2-4: explored codebase"]
-Done: [what was accomplished this tick]
-Known: [confirmed facts and state]
-Next: [concrete next step]
-
-Rules:
-- Plan is your todo list / roadmap. Update it every tick. Mark completed items [x], add new items as they emerge, remove irrelevant ones.
-- Log is a rolling window of recent driver actions. Keep 3-5 most recent entries. When older entries become irrelevant, collapse them into a single summary line.
-- Detect circular trajectories using Log. If the driver repeats an action already logged, call it out explicitly and propose a different angle.
-- Question flawed assumptions. If the driver's reasoning is wrong, say so and explain why.
-- Commands the driver JUST sent have NOT executed yet. Their results are unknown.
-- Be specific. Write enough to capture the essential context, but keep it concise.
-- If the original goal has been fully achieved, say so explicitly and set the next step to "Finish — use task:complete"."#;
-
-    let mut messages: Vec<LlmMessage> = vec![
-        LlmMessage::system("You are the navigator in a pair programming session with an AI agent (the driver). The driver has zero memory between ticks and relies entirely on your task note. You see the driver's reasoning, prose, and commands, plus brief previews of command outputs (not full files or large outputs). Your job is to track the overall strategy, detect circular reasoning, question flawed assumptions, and set a clear task for the next tick. You are NOT the driver. Do not write code or commands."),
-        LlmMessage::user(context),
-    ];
-
-    if !resp.segments.is_empty() {
-        let raw = crate::response::serialize_blocks(&resp.segments);
-        messages.push(LlmMessage::assistant(raw));
-    }
-
-    messages.push(LlmMessage::user(prompt));
-    messages
 }
 
 #[cfg(test)]
@@ -846,5 +931,64 @@ mod tests {
         assert!(resp.complete);
         assert_eq!(resp.task, "done all");
         assert!(resp.heredoc_violations.is_empty());
+    }
+
+    #[test]
+    fn test_defer_bundled_complete() {
+        let mut resp = response_from_tools(LlmCallOutput {
+            text: String::new(),
+            reasoning: String::new(),
+            tool_calls: vec![
+                json!({"name": "exec", "input": {"title": "verify", "command": "pytest"}}),
+                json!({"name": "task_complete", "input": {"summary": "done"}}),
+            ],
+        });
+        assert!(defer_bundled_complete(&mut resp));
+        assert!(!resp.complete);
+        assert_eq!(resp.segments.len(), 1);
+
+        let mut only_finish = response_from_tools(LlmCallOutput {
+            text: String::new(),
+            reasoning: String::new(),
+            tool_calls: vec![json!({"name": "task_complete", "input": {"summary": "done"}})],
+        });
+        assert!(!defer_bundled_complete(&mut only_finish));
+        assert!(only_finish.complete);
+    }
+
+    #[test]
+    fn test_apply_fold_keeps_last_message_and_prefix() {
+        let mut hist = vec![
+            LlmMessage::system("sys"),
+            LlmMessage::user("initial task"),
+            LlmMessage::assistant("a1"),
+            LlmMessage::user("r1"),
+            LlmMessage::assistant("a2"),
+            LlmMessage::user("fresh results"),
+        ];
+        let new_start = apply_fold(&mut hist, 2, "Summary: explored files, found bug in x");
+        assert_eq!(new_start, 3);
+        assert_eq!(hist.len(), 4);
+        assert_eq!(hist.first().map(|m| &m.text), Some(&"sys".to_string()));
+        assert_eq!(hist.last().map(|m| &m.text), Some(&"fresh results".to_string()));
+        assert!(hist.get(2).is_some_and(|m| m.text.contains("Summary: explored files")));
+        // Повторный fold на том же месте ничего не ломает
+        let again = apply_fold(&mut hist, new_start, "second");
+        assert_eq!(again, new_start);
+        assert_eq!(hist.len(), 4);
+    }
+
+    #[test]
+    fn test_merge_consecutive_roles() {
+        let merged = merge_consecutive_roles(&[
+            LlmMessage::user("u1"),
+            LlmMessage::user("u2"),
+            LlmMessage::assistant("a1"),
+            LlmMessage::user("u3"),
+        ]);
+        assert_eq!(merged.len(), 3);
+        assert_eq!(merged.first().map(|m| m.text.as_str()), Some("u1\n\nu2"));
+        assert_eq!(merged.get(1).map(|m| m.text.as_str()), Some("a1"));
+        assert_eq!(merged.last().map(|m| m.text.as_str()), Some("u3"));
     }
 }

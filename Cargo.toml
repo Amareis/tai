@@ -22,7 +22,15 @@ dotenv = "0.15.0"
 
 [lints.clippy]
 pedantic = { level = "deny", priority = -1 }
-missing-errors-doc = "allow"
+missing_errors_doc = "allow"
+assigning_clones = "allow"
+doc_markdown = "allow"
+if_not_else = "allow"
+map_unwrap_or = "allow"
+too_many_lines = "allow"
+uninlined_format_args = "allow"
+format_push_string = "allow"
+single_char_add_str = "allow"
 panic = "deny"
 indexing_slicing = "deny"
 unwrap_used = "deny"
