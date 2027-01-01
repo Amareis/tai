@@ -486,6 +486,10 @@ impl LlmAgent {
         let mut thinks = false;
         let mut pending: HashMap<i64, PendingTool> = HashMap::new();
         let mut tool_calls: Vec<Value> = Vec::new();
+        let mut in_tok: i64 = 0;
+        let mut cache_read: i64 = 0;
+        let mut cache_create: i64 = 0;
+        let mut out_tok: i64 = 0;
 
         while let Some(result) = stream.next().await {
             match result {
@@ -554,6 +558,20 @@ impl LlmAgent {
                         tool_calls.push(json!({"name": pt.name, "input": input}));
                     }
                 }
+                Ok(MessageStreamEvent::MessageStart(ev)) => {
+                    let u = &ev.message.usage;
+                    in_tok = u.input_tokens;
+                    cache_read = u.cache_read_input_tokens.unwrap_or(0);
+                    cache_create = u.cache_creation_input_tokens.unwrap_or(0);
+                }
+                Ok(MessageStreamEvent::MessageDelta(ev)) => {
+                    if let Some(u) = ev.usage {
+                        out_tok = u.output_tokens;
+                        if let Some(t) = u.input_tokens && t > 0 {
+                            in_tok = t;
+                        }
+                    }
+                }
                 Ok(_) => {}
                 Err(e) => {
                     warn!("llm: stream error: {e:#?}");
@@ -565,6 +583,10 @@ impl LlmAgent {
             println!("\nDONE");
         }
 
+        info!(
+            "llm usage: model={} in={} cache_read={} cache_create={} out={}",
+            model, in_tok, cache_read, cache_create, out_tok
+        );
         info!(
             "llm: stream complete, text {} bytes, reasoning {} bytes, tool_calls {}",
             text.len(),
