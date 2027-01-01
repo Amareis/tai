@@ -44,6 +44,8 @@ Drive the driver through clear phases:
 Context folding (`fold_summary`):
 When a phase or meaningful episode is complete and its raw tool logs are no longer needed verbatim, pass `fold_summary`: a compact, information-dense structured memory of that span (Summary, Evidence, Artifacts, Side effects, Assumptions, Open issues, Lessons). The system folds that span of driver history into this node while keeping the latest tool results raw. Omit/leave empty `fold_summary` when the current phase span is still actively needed verbatim.
 
+You have PERSISTENT STATE: your history of past observations, your own earlier directives and your running `state_note` are preserved between calls. Do not re-analyze from scratch or flip strategy without cause — build on what is already established. Track which task requirements are already verified and which remain open. Use `state_note` to update your running strategic memory (confirmed facts, verified criteria, open risks) concisely.
+
 Always respond by calling the `navigate` tool exactly once. Keep `directive` concrete and concise (2-6 sentences).";
 
 struct LlmCallOutput {
@@ -70,6 +72,13 @@ struct DriverInner {
     pending_windows: Vec<String>,
 }
 
+struct NavInner {
+    initialized: bool,
+    steps: usize,
+    history: Vec<LlmMessage>,
+    last_state_note: String,
+}
+
 pub struct LlmAgent {
     model: String,
     navigator_model: String,
@@ -78,6 +87,7 @@ pub struct LlmAgent {
     nav_max_tokens: i64,
     pub tui: bool,
     inner: Mutex<DriverInner>,
+    nav_inner: Mutex<NavInner>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -174,7 +184,8 @@ fn navigate_tool_schema() -> Vec<ToolUnion> {
         json!({
             "phase": {"type": "string", "enum": ["explore", "plan", "implement", "verify"]},
             "directive": {"type": "string", "description": "Concrete instruction for the driver's next actions (2-6 sentences)."},
-            "fold_summary": {"type": "string", "description": "Optional structured fold result for the completed phase span (Summary, Evidence, Artifacts, Side effects, Open issues, Lessons). Omit when span should stay raw."}
+            "fold_summary": {"type": "string", "description": "Optional structured fold result for the completed phase span (Summary, Evidence, Artifacts, Side effects, Open issues, Lessons). Omit when span should stay raw."},
+            "state_note": {"type": "string", "description": "Running strategic memory: confirmed facts, verified task criteria, open risks and rationale. Carried across turns."}
         }),
         &["phase", "directive"],
     )]
@@ -404,6 +415,12 @@ impl LlmAgent {
                 last_driver_actions: String::new(),
                 pending_windows: Vec::new(),
             }),
+            nav_inner: Mutex::new(NavInner {
+                initialized: false,
+                steps: 0,
+                history: Vec::new(),
+                last_state_note: String::new(),
+            }),
         })
     }
 
@@ -427,17 +444,15 @@ impl LlmAgent {
         body
     }
 
-    fn build_navigator_prompt(inner: &DriverInner, nav_preview: &str) -> String {
+    fn build_navigator_obs(inner: &DriverInner, nav_preview: &str) -> String {
         let est_tokens: usize = inner.history.iter().map(|m| m.text.len()).sum::<usize>() / 4;
         let span_msgs = inner.history.len().saturating_sub(inner.phase_start);
         format!(
-            "## Original task (immutable goal)\n{}\n\n## Current state\nPhase: {}\nLast navigator directive: {}\n\n## Driver's previous reasoning/prose\n{}\n\n## Driver's previous actions (tools)\n{}\n\n## Latest tool results (previews)\n{}\n\n## Driver context budget\nDriver history: {} messages (~{} tokens est.), current unfolded phase span: {} messages.\n\nDecide next phase/directive (and fold_summary if closing a completed span). Call `navigate` tool now.",
-            inner.original_goal,
+            "- Current phase in tracker: {}\n- Driver's latest reasoning/prose:\n{}\n- Driver's latest tool calls:\n{}\n- Latest tool results (previews):\n{}\n- Driver context stats: {} history messages (~{} tokens est.), unfolded phase span {} messages.\nCall `navigate` tool with next directive (and fold_summary / updated state_note if appropriate).",
             inner.current_phase,
-            inner.last_directive,
-            truncate_chars(&inner.last_driver_prose, 2_000),
-            truncate_chars(&inner.last_driver_actions, 3_000),
-            truncate_chars(nav_preview, 6_000),
+            truncate_chars(&inner.last_driver_prose, 1_800),
+            truncate_chars(&inner.last_driver_actions, 2_000),
+            truncate_chars(nav_preview, 4_000),
             inner.history.len(),
             est_tokens,
             span_msgs,
@@ -603,68 +618,131 @@ impl LlmAgent {
 
     async fn run_navigator(
         &self,
-        prompt: String,
+        obs: String,
+        original_goal: &str,
         current_phase: &str,
         tui: bool,
     ) -> (String, String, String) {
-        let messages = vec![
+        let fallback_messages = vec![
             LlmMessage::system(NAVIGATOR_SYSTEM_PROMPT),
-            LlmMessage::user(prompt),
+            LlmMessage::user(format!("# Original immutable task goal\n{original_goal}\n\n{obs}")),
         ];
-        match self
+        let messages = if let Ok(mut ni) = self.nav_inner.lock() {
+            if !ni.initialized {
+                let init_msg = format!(
+                    "You are guiding a driver agent over a long session. Below is the immutable original task goal and the first observation of the driver's work. Your own past directives and observations stay in your history across turns — use them and your `state_note` to build persistent strategic memory.\n\n# Original immutable task goal\n{original_goal}\n\n# Initial observation\n{obs}"
+                );
+                ni.history = vec![
+                    LlmMessage::system(NAVIGATOR_SYSTEM_PROMPT),
+                    LlmMessage::user(init_msg),
+                ];
+                ni.initialized = true;
+            } else {
+                let step_no = ni.steps + 1;
+                ni.history.push(LlmMessage::user(format!(
+                    "## Observation #{step_no} (new driver progress only)\n{obs}"
+                )));
+            }
+            ni.steps += 1;
+
+            // Схлопываем старые середины только при очень длинной истории (> 44 сообщений),
+            // сохраняя системный промпт, начальную задачу, state_note-маркер и последние 20 сообщений.
+            if ni.history.len() > 44 {
+                let cut_end = ni.history.len() - 20;
+                if cut_end > 2 {
+                    let note = format!(
+                        "[Condensed earlier observations — cumulative state note so far]\n{}",
+                        if ni.last_state_note.trim().is_empty() {
+                            "See subsequent directives and assistant messages in this conversation for established facts.".to_string()
+                        } else {
+                            ni.last_state_note.clone()
+                        }
+                    );
+                    ni.history.splice(2..cut_end, [LlmMessage::user(note)]);
+                }
+            }
+            ni.history.clone()
+        } else {
+            fallback_messages
+        };
+
+        let call_res = self
             .call_llm(
                 &self.navigator_model,
                 &messages,
                 navigate_tool_schema(),
                 self.nav_max_tokens,
             )
-            .await
-        {
+            .await;
+
+        let (phase, directive, fold_summary, assistant_record, new_state_note) = match call_res {
             Ok(out) => {
+                let mut found: Option<(String, String, String, String)> = None;
                 for c in &out.tool_calls {
                     if c.get("name").and_then(Value::as_str) == Some("navigate") {
                         let input = c.get("input").cloned().unwrap_or(Value::Null);
-                        let mut phase = str_field(&input, "phase");
-                        if phase.is_empty() {
-                            phase = current_phase.to_string();
+                        let mut ph = str_field(&input, "phase");
+                        if ph.is_empty() {
+                            ph = current_phase.to_string();
                         }
-                        let mut directive = str_field(&input, "directive");
-                        if directive.trim().is_empty() {
-                            directive = "Continue progressing toward the original goal.".to_string();
+                        let mut dir = str_field(&input, "directive");
+                        if dir.trim().is_empty() {
+                            dir = "Continue progressing toward the original goal.".to_string();
                         }
-                        let fold_summary = str_field(&input, "fold_summary");
-                        if tui {
-                            println!("\n[NAVIGATOR {}] {}\n", phase, directive);
-                            if !fold_summary.trim().is_empty() {
-                                println!("[NAVIGATOR FOLD {} bytes]\n", fold_summary.len());
-                            }
-                        }
-                        return (phase, directive, fold_summary);
+                        let fs = str_field(&input, "fold_summary");
+                        let sn = str_field(&input, "state_note");
+                        found = Some((ph, dir, fs, sn));
+                        break;
                     }
                 }
-                let directive = if out.text.trim().is_empty() {
-                    "Continue progressing toward the original goal.".to_string()
+                if let Some((ph, dir, fs, sn)) = found {
+                    let record = serde_json::to_string(&json!({
+                        "phase": ph,
+                        "directive": dir,
+                        "folded": !fs.trim().is_empty(),
+                        "state_note": sn,
+                    }))
+                    .unwrap_or_else(|_| format!("phase={ph} directive={dir}"));
+                    if tui {
+                        println!("\n[NAVIGATOR {ph}] {dir}\n");
+                        if !fs.trim().is_empty() {
+                            println!("[NAVIGATOR FOLD {} bytes]\n", fs.len());
+                        }
+                    }
+                    (ph, dir, fs, record, sn)
                 } else {
-                    truncate_chars(out.text.trim(), 1_500)
-                };
-                (current_phase.to_string(), directive, String::new())
+                    let dir = if out.text.trim().is_empty() {
+                        "Continue progressing toward the original goal.".to_string()
+                    } else {
+                        truncate_chars(out.text.trim(), 1_500)
+                    };
+                    let record = format!("[text response] {dir}");
+                    (current_phase.to_string(), dir, String::new(), record, String::new())
+                }
             }
             Err(e) => {
                 warn!("navigator call failed: {e}; using fallback directive");
-                (
-                    current_phase.to_string(),
-                    "Navigator temporarily unavailable. Continue toward the original goal using normal explore -> implement -> verify discipline.".to_string(),
-                    String::new(),
-                )
+                let dir = "Navigator temporarily unavailable. Continue toward the original goal using normal explore -> implement -> verify discipline.".to_string();
+                let record = format!("[fallback] {dir}");
+                (current_phase.to_string(), dir, String::new(), record, String::new())
             }
+        };
+
+        if let Ok(mut ni) = self.nav_inner.lock() {
+            if !new_state_note.trim().is_empty() {
+                ni.last_state_note = new_state_note;
+            }
+            ni.history.push(LlmMessage::assistant(assistant_record));
         }
+
+        (phase, directive, fold_summary)
     }
 }
 
 #[async_trait]
 impl Agent for LlmAgent {
     async fn step(&self, state: &State) -> Result<AgentResponse, AgentError> {
-        let (nav_prompt, current_phase_for_nav) = {
+        let (nav_prompt, current_phase_for_nav, original_goal_for_nav) = {
             let mut inner = self
                 .inner
                 .lock()
@@ -712,12 +790,12 @@ impl Agent for LlmAgent {
                 results_msg
             };
 
-            let nav_prompt = Self::build_navigator_prompt(&inner, &nav_preview);
-            (nav_prompt, inner.current_phase.clone())
+            let nav_prompt = Self::build_navigator_obs(&inner, &nav_preview);
+            (nav_prompt, inner.current_phase.clone(), inner.original_goal.clone())
         };
 
         let (phase, directive, fold_summary) = self
-            .run_navigator(nav_prompt, &current_phase_for_nav, self.tui)
+            .run_navigator(nav_prompt, &original_goal_for_nav, &current_phase_for_nav, self.tui)
             .await;
 
         let (driver_messages, original_goal, phase_for_status, directive_for_status) = {
