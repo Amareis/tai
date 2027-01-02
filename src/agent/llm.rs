@@ -42,7 +42,8 @@ Rules:
 8. Context resets are decided ONLY by the navigator — never decide on your own to wipe context or start from scratch because you feel confused. If you receive a `[Context reset requested by navigator]` message, the decision is final: do not run project commands, call `prepare_handoff` ONCE with non-empty `files` (paths like `work/src/...`) and small read-only `commands` plus terse `notes` on verified progress and pitfalls. Never answer with prose only and never intentionally choose an empty carry. Otherwise leave `prepare_handoff` unused.
 9. Terse technical style: write explanations and `notes` as short keyword-dense fragments/bullets (exact paths, commands, flags, errors, ->), not full polished sentences. No politeness filler, no repeating instructions back. Keep prose before tool calls to <=1-2 short lines.
 10. Messages starting with `[Navigator question` are socratic questions from a critic about rationale or alternatives, NOT orders. Answer briefly (verify against code/tests first if unsure), weigh any `Alternatives` (you may pick a different option of your own), then act as you judge technically best — if you reject a suggested alternative, explain why in 1 short clause.
-11. Use `report_issue` with `blocking: true` ONLY when genuinely stuck or confused (file contents on disk contradict your memory of your own edits, repeated approaches keep failing, unclear strategic next step): call `report_issue` ALONE (no exec/edit/write in the same response) — the harness pauses your turn, asks the navigator synchronously and returns its decision to you inside the same step. Follow that decision; never respond to confusion by wiping context yourself or burning turns on git forensics or replaying session logs.";
+11. Use `report_issue` with `blocking: true` ONLY when genuinely stuck or confused (file contents on disk contradict your memory of your own edits, repeated approaches keep failing, unclear strategic next step): call `report_issue` ALONE (no exec/edit/write in the same response) — the harness pauses your turn, asks the navigator synchronously and returns its decision to you inside the same step. Follow that decision; never respond to confusion by wiping context yourself or burning turns on git forensics or replaying session logs.
+12. Implement in small compiling slices, never design a whole complex subsystem purely in thought: keep per-turn reasoning focused on the immediate next action (aim <150 words of thinking before a tool call), read fresh code and apply one small edit or run one check right away. Never emit turns that are only internal deliberation with no tool call.";
 
 const NAVIGATOR_SYSTEM_PROMPT: &str = "\
 You are the navigator — a passenger with the map, NOT the driver. The driver alone holds the steering wheel and chooses tools, commands and edit text. Your job is strategic direction, task board hygiene and context memory hygiene (CLM folding) — never driving the wheel for it.
@@ -1560,6 +1561,41 @@ impl LlmAgent {
         bounded_finish_wait(rx, timeout_dur).await
     }
 
+    /// Main driver LLM call with inline circuit-breaker for thinking-only max_tokens truncations.
+    /// Empty (0 text, 0 tool_calls) responses are NEVER pushed into persistent driver history —
+    /// instead a bounded retry with ToolChoice::any() forces one native tool call in the same step.
+    async fn call_driver_with_recovery(&self, messages: &[LlmMessage]) -> Result<LlmCallOutput, AgentError> {
+        let mut out = self.call_llm(&self.model, messages, tools_schema(), self.max_tokens, None).await?;
+        let mut attempts = 0usize;
+        while out.tool_calls.is_empty() && out.text.trim().is_empty() && attempts < 3 {
+            attempts += 1;
+            warn!(
+                "driver empty thinking-only response (max_tokens cut) — inline forced-tool recovery attempt {attempts}/3"
+            );
+            let mut rmsgs = messages.to_vec();
+            rmsgs.push(LlmMessage::user(
+                "Harness recovery: your previous response hit max_tokens inside internal reasoning and emitted NO text and NO tool calls. Do NOT re-plan the whole subsystem in thought. Keep any reasoning under 80 words and emit ONE small concrete native tool call right now (read a relevant file or apply the smallest next edit).".to_string(),
+            ));
+            match self
+                .call_llm(&self.model, &rmsgs, tools_schema(), self.max_tokens, Some(ToolChoice::any()))
+                .await
+            {
+                Ok(ro) => out = ro,
+                Err(e) => {
+                    warn!("inline recovery LLM call failed: {e}");
+                    break;
+                }
+            }
+        }
+        if attempts > 0 {
+            info!(
+                "driver empty-response inline recovery finished after {attempts} attempt(s), recovered_tool_calls={}",
+                out.tool_calls.len()
+            );
+        }
+        Ok(out)
+    }
+
     async fn call_prepare_handoff(&self, prep_msgs: &[LlmMessage]) -> (bool, Vec<String>, Vec<String>, String) {
         match self
             .call_llm(
@@ -2386,9 +2422,7 @@ impl Agent for LlmAgent {
         let mut final_receipt: String;
 
         loop {
-            let out = self
-                .call_llm(&self.model, &messages, tools_schema(), self.max_tokens, None)
-                .await?;
+            let out = self.call_driver_with_recovery(&messages).await?;
             let prompt_tokens = last_prompt_tokens_from_usage(out.usage);
             if let Ok(mut inner) = self.inner.lock() {
                 inner.last_prompt_tokens = prompt_tokens;
