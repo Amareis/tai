@@ -291,28 +291,33 @@ impl Server {
                 continue;
             }
 
-            let prev_output = outputs.get(path).cloned();
+            // Свежий диск, а не кэш окна `outputs`: правки через `exec`/предыдущие команды не должны затираться старым снимком.
+            let abs_path = self.session.workspace().join(path);
+            let file_content = match tokio::fs::read_to_string(&abs_path).await {
+                Ok(content) => content,
+                Err(e) => {
+                    warn!("edit error for {path}: failed to read fresh file: {e}");
+                    let output = crate::backend::CmdOutput {
+                        exit_code: 1,
+                        stdout: format!("edit error: failed to read {path} from disk: {e}"),
+                    };
+                    outputs.insert(path.clone(), output);
+                    continue;
+                }
+            };
 
             let mut edit_data = Vec::new();
             let mut ranges = Vec::new();
             for cmd in &all_commands {
-                if let Some(ref out) = prev_output {
-                    match edit_command::validate_search_unique(cmd, &out.stdout) {
-                        Ok(pos) => {
-                            ranges.push((pos, pos + cmd.search.len()));
-                            edit_data.push((pos, cmd.search.as_str(), cmd.replace.as_str()));
-                        }
-                        Err(e) => {
-                            edit_err = Some(e);
-                            break;
-                        }
+                match edit_command::validate_search_unique(cmd, &file_content) {
+                    Ok(pos) => {
+                        ranges.push((pos, pos + cmd.search.len()));
+                        edit_data.push((pos, cmd.search.as_str(), cmd.replace.as_str()));
                     }
-                } else {
-                    edit_err = Some(edit_command::EditError::Parse {
-                        line: 0,
-                        message: format!("no file output available for {path}"),
-                    });
-                    break;
+                    Err(e) => {
+                        edit_err = Some(e);
+                        break;
+                    }
                 }
             }
 
@@ -336,10 +341,8 @@ impl Server {
                 continue;
             }
 
-            let file_content = prev_output.as_ref().map(|o| o.stdout.clone()).unwrap_or_default();
             let new_content = edit_command::apply_edits(&file_content, &edit_data);
-            let abs_path = self.session.workspace().join(path);
-            if let Err(e) = tokio::fs::write(&abs_path, new_content).await {
+            if let Err(e) = tokio::fs::write(&abs_path, &new_content).await {
                 warn!("edit error for {path}: failed to write file: {e}");
                 let output = crate::backend::CmdOutput {
                     exit_code: 1,
@@ -349,8 +352,12 @@ impl Server {
                 continue;
             }
 
-            let file_view = self.back.file(path).await;
-            outputs.insert(path.clone(), file_view);
+            let report = edit_command::format_edit_diff_report(path, &file_content, &new_content);
+            let output = crate::backend::CmdOutput {
+                exit_code: 0,
+                stdout: report,
+            };
+            outputs.insert(path.clone(), output);
 
             move_to_end(segments, path);
             if let Some(first) = blocks.first() {

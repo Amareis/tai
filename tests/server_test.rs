@@ -235,8 +235,8 @@ async fn edit_mode_modifies_file() {
                     "expected 'REPLACED' in output, got: {stdout}"
                 );
                 assert!(
-                    !stdout.contains("line two"),
-                    "should not contain 'line two', got: {stdout}"
+                    stdout.contains("edit ok:") && stdout.lines().count() < 20,
+                    "expected compact edit diff report instead of full file dump, got: {stdout}"
                 );
             },
             AgentResponse::block("edit-test.txt", BlockMode::Close, "").with_task("closing"),

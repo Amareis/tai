@@ -571,29 +571,19 @@ fn response_from_tools(out: LlmCallOutput) -> AgentResponse {
     resp
 }
 
+/// Предварительная проверка только синтаксиса edit. Поиск `search` и его уникальность
+/// проверяет ядро по СВЕЖЕМУ содержимому диска в `apply_response` (не по кэшу окон `outputs`),
+/// а ошибки возвращает драйверу как `edit error: ...` в output с exit_code 1.
 fn check_edit_violations(
     segments: &[ParsedBlock],
-    outputs: &std::collections::HashMap<String, crate::backend::CmdOutput>,
+    _outputs: &std::collections::HashMap<String, crate::backend::CmdOutput>,
 ) -> Vec<String> {
     let mut violations = Vec::new();
     for block in segments {
-        if let BlockMode::Edit(ref cmd_opt) = block.mode {
-            if cmd_opt.is_none() {
-                violations.push(format!("edit:{} — edit command not parsed.", block.window));
-                continue;
-            }
-            let Some(output) = outputs.get(&block.window) else {
-                violations.push(format!(
-                    "edit:{} — no file output available. View the file first with a file block.",
-                    block.window
-                ));
-                continue;
-            };
-            if let Some(cmd) = cmd_opt.as_ref()
-                && let Err(e) = edit_command::validate_search_unique(cmd, &output.stdout)
-            {
-                violations.push(format!("edit:{} — {e}", block.window));
-            }
+        if let BlockMode::Edit(ref cmd_opt) = block.mode
+            && cmd_opt.is_none()
+        {
+            violations.push(format!("edit:{} — edit command not parsed.", block.window));
         }
     }
     violations
@@ -1765,7 +1755,7 @@ mod tests {
     }
 
     #[test]
-    fn test_check_edit_violations_text_mismatch() {
+    fn test_check_edit_violations_delegates_match_to_fresh_disk() {
         let cmd = edit_command::parse_edit_command(
             "<<'SEARCH'\nwrong line\nSEARCH\n<<'REPLACE'\nREPLACED\nREPLACE",
         )
@@ -1786,8 +1776,24 @@ mod tests {
             },
         );
         let violations = check_edit_violations(&segments, &outputs);
-        assert_eq!(violations.len(), 1);
-        assert!(violations[0].contains("wrong line"));
+        assert!(violations.is_empty(), "mismatch against stale window cache must not block edit; core checks fresh disk");
+    }
+
+    #[test]
+    fn test_check_edit_violations_without_open_file_window_allowed() {
+        let cmd = edit_command::parse_edit_command(
+            "<<'SEARCH'\nfoo\nSEARCH\n<<'REPLACE'\nbar\nREPLACE",
+        )
+        .unwrap();
+        let segments = vec![ParsedBlock {
+            window: "work/src/never_opened.rs".into(),
+            mode: BlockMode::Edit(Some(cmd)),
+            content: String::new(),
+            prose: None,
+            dashboard: false,
+        }];
+        let outputs = std::collections::HashMap::new();
+        assert!(check_edit_violations(&segments, &outputs).is_empty());
     }
 
     #[test]
