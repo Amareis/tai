@@ -186,6 +186,76 @@ pub fn apply_edits(content: &str, edits: &[(usize, &str, &str)]) -> String {
     result
 }
 
+/// Компактный diff-отчёт об одной применённой правке файла (заменяет вываливание полного `cat` файла в output окна).
+#[must_use]
+pub fn format_edit_diff_report(path: &str, before: &str, after: &str) -> String {
+    use std::fmt::Write;
+
+    const MAX_LINES: usize = 120;
+    let before_lines: Vec<&str> = before.lines().collect();
+    let after_lines: Vec<&str> = after.lines().collect();
+
+    let prefix = before_lines
+        .iter()
+        .zip(after_lines.iter())
+        .take_while(|(a, b)| a == b)
+        .count();
+    let max_suffix = before_lines.len().min(after_lines.len()).saturating_sub(prefix);
+    let suffix = before_lines
+        .iter()
+        .rev()
+        .zip(after_lines.iter().rev())
+        .take(max_suffix)
+        .take_while(|(a, b)| a == b)
+        .count();
+
+    let old_end = before_lines.len().saturating_sub(suffix);
+    let new_end = after_lines.len().saturating_sub(suffix);
+    let old_mid = before_lines.get(prefix..old_end).unwrap_or(&[]);
+    let new_mid = after_lines.get(prefix..new_end).unwrap_or(&[]);
+
+    if old_mid.is_empty() && new_mid.is_empty() {
+        return format!("edit ok: {path} (no textual changes)");
+    }
+
+    let mut out = format!("edit ok: {path} ({} -> {} lines)\n", before_lines.len(), after_lines.len());
+    let mut emitted = 1usize;
+    if prefix > 0
+        && let Some(ctx) = before_lines.get(prefix - 1)
+        && emitted < MAX_LINES
+    {
+        let _ = writeln!(out, "  L{prefix}: {ctx}");
+        emitted += 1;
+    }
+    for (i, line) in old_mid.iter().enumerate() {
+        if emitted >= MAX_LINES {
+            break;
+        }
+        let lineno = prefix + i + 1;
+        let _ = writeln!(out, "- L{lineno}: {line}");
+        emitted += 1;
+    }
+    for (i, line) in new_mid.iter().enumerate() {
+        if emitted >= MAX_LINES {
+            break;
+        }
+        let lineno = prefix + i + 1;
+        let _ = writeln!(out, "+ L{lineno}: {line}");
+        emitted += 1;
+    }
+    if let Some(ctx) = before_lines.get(old_end)
+        && emitted < MAX_LINES
+    {
+        let _ = writeln!(out, "  L{}: {ctx}", old_end + 1);
+    }
+    let total_changed = old_mid.len() + new_mid.len();
+    let shown_changed = emitted.saturating_sub(2);
+    if shown_changed < total_changed {
+        let _ = writeln!(out, "... (diff truncated, {} changed lines omitted)", total_changed - shown_changed);
+    }
+    out
+}
+
 #[must_use]
 pub fn serialize_edit_command(cmd: &EditCommand) -> String {
     format!(

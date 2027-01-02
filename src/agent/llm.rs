@@ -24,11 +24,12 @@ const MAX_RETRIES: usize = 3;
 const MAX_WINDOW_CHARS: usize = 30_000;
 const FINISH_REVIEW_TIMEOUT: Duration = Duration::from_secs(90);
 const HARD_CONTEXT_GUARD_PCT: u64 = 75;
+const MAX_BLOCKING_REPORTS_PER_STEP: usize = 2;
 
 const DRIVER_SYSTEM_PROMPT: &str = "\
 You are `tai`, a terminal coding agent. You run in a continuous multi-turn tool-calling loop with persistent history (your memory between turns is preserved automatically).
 Act through the provided tools (`exec`, `watch`, `file`, `close`, `ask`, `write`, `edit`, `report_issue`, `task_complete`). Do NOT write markdown code blocks or heredocs for commands — call the tools directly. Brief prose before tool calls is fine.
-Use `report_issue` (title, detail, optional severity) to record an unrelated side problem in the task backlog without abandoning your current task; it is never executed as a shell command.
+Use `report_issue` (title, detail, optional severity, optional blocking) for problems: default `blocking: false` records an unrelated side issue into the task backlog without pausing work; `blocking: true` pauses your turn to get the navigator's decision synchronously. It is never executed as a shell command.
 
 Rules:
 1. No speculation: never describe results you have not seen in tool outputs. Tool results arrive in a following user message after commands execute.
@@ -38,9 +39,10 @@ Rules:
 5. Steering-wheel ownership: YOU hold the steering wheel and own technical execution. A navigator watches and may send notes formatted as `[Navigator | phase: ...]` or `[Navigator review — finish not approved | phase: ...]`. Treat its notes as strategic recommendations about goals, priorities and acceptance criteria — NEVER as binding orders on which specific tool, command, regex or edit call to make. If a note prescribes a technically wrong command/regex, tells you to skip reading files, or contradicts what you actually see on disk, ignore its technique and do the technically correct thing (briefly note why in 1 short clause). Do not call `task_complete` again until review blockers are resolved.
 6. Before calling `edit` on a path, ALWAYS verify current content by reading the file (or fresh diff/snippet you just saw this turn). Never edit blindly from memory or from a stale handoff snippet just because someone asked you not to read. Pass exact `search` text appearing once.
 7. Call `task_complete` ONLY as a standalone response after verification results have been seen (never together with other commands or edits). Never mark complete with unverified claims or leftover test artifacts in the project.
-8. If you receive a `[Context reset requested by navigator]` message, do not run project commands — call `prepare_handoff` once with `files`, `commands` and `notes` to select what enters your clean new context. Otherwise leave `prepare_handoff` unused.
+8. Context resets are decided ONLY by the navigator — never decide on your own to wipe context or start from scratch because you feel confused. If you receive a `[Context reset requested by navigator]` message, the decision is final: do not run project commands, call `prepare_handoff` ONCE with non-empty `files` (paths like `work/src/...`) and small read-only `commands` plus terse `notes` on verified progress and pitfalls. Never answer with prose only and never intentionally choose an empty carry. Otherwise leave `prepare_handoff` unused.
 9. Terse technical style: write explanations and `notes` as short keyword-dense fragments/bullets (exact paths, commands, flags, errors, ->), not full polished sentences. No politeness filler, no repeating instructions back. Keep prose before tool calls to <=1-2 short lines.
-10. Messages starting with `[Navigator question` are socratic questions from a critic about rationale or alternatives, NOT orders. Answer briefly (verify against code/tests first if unsure), weigh any `Alternatives` (you may pick a different option of your own), then act as you judge technically best — if you reject a suggested alternative, explain why in 1 short clause.";
+10. Messages starting with `[Navigator question` are socratic questions from a critic about rationale or alternatives, NOT orders. Answer briefly (verify against code/tests first if unsure), weigh any `Alternatives` (you may pick a different option of your own), then act as you judge technically best — if you reject a suggested alternative, explain why in 1 short clause.
+11. Use `report_issue` with `blocking: true` ONLY when genuinely stuck or confused (file contents on disk contradict your memory of your own edits, repeated approaches keep failing, unclear strategic next step): call `report_issue` ALONE (no exec/edit/write in the same response) — the harness pauses your turn, asks the navigator synchronously and returns its decision to you inside the same step. Follow that decision; never respond to confusion by wiping context yourself or burning turns on git forensics or replaying session logs.";
 
 const NAVIGATOR_SYSTEM_PROMPT: &str = "\
 You are the navigator — a passenger with the map, NOT the driver. The driver alone holds the steering wheel and chooses tools, commands and edit text. Your job is strategic direction, task board hygiene and context memory hygiene (CLM folding) — never driving the wheel for it.
@@ -65,6 +67,8 @@ You have THREE tools — choose exactly ONE per turn:
 - Genuine strategic stall confirmed AFTER questioning (or >=3 failed attempts with no progress from questions): recommend changing APPROACH CATEGORY without literal code/regexes, or set one forced criterion.
 - Finish review rejection: driver requested finish without sufficient evidence or with possible leftover artifacts -> set `finish_approved: false` and state only which acceptance criteria remain unverified (driver chooses the exact commands to verify).
 - Context hygiene / planning structure: context reset (`reset_next_goal`), `task_order` for multi-task execution after recon data is available, or `backlog` status updates.
+- Blocking driver report (`## Driver BLOCKING report_issue` observation): driver is paused mid-turn waiting for your answer. Respond with `direct` (goal/approach category/criteria) or `ask_driver` or `reset_next_goal` (if clean reset genuinely needed) — NEVER a bare silent `continue_work` on a blocking report.
+- Blocking handoff review (`BLOCKING HANDOFF REVIEW` observation): reset is already decided and driver gave empty/invalid carry. In `directive` name concisely which files/facts/criteria MUST be carried into handoff (or justify minimal carry) — never dictate shell scripts.
 
 Multi-task / multi-ticket ordering policy (`task_order`):
 - When the goal contains MULTIPLE tasks/subtasks, FIRST keep the driver in `explore` phase with NO implementation edits (use `direct` with `phase: \"explore\"` and a strategic `directive` asking the driver to inspect the codebase for ALL tasks — read relevant files, locate shared modules/dependencies and report concrete code findings per task; driver chooses its own tools/commands and you must never dictate specific tool calls, commands, regexes or search/replace strings, nor forbid file reads). Do NOT let the driver blindly implement tasks in prompt-listed order before recon.
@@ -78,6 +82,7 @@ Phases meaning (milestones, not micro-instructions):
 
 Context folding (`fold_summary`):
 Use `fold_summary` ONLY to record an ALREADY completed, verified span — never push driver to close a phase just so you can fold. Format: dense facts (Summary, Evidence, Artifacts, Side effects, Open issues, Lessons), <=150 words.
+For YOUR OWN observation history hygiene: when completed phase chains accumulate or your observation span grows large (~40+ messages), pass `phase_chain_summary` (structured tree of completed phases + global checklist + current `task_order` progress) so your older observation messages fold into one node. Do not leave your history growing indefinitely.
 
 You have PERSISTENT STATE (`nav` history, earlier decisions, `state_note`): do not re-litigate settled facts or flip strategy without new evidence. `state_note` <=60 words tracks confirmed facts, verified criteria and open risks.
 
@@ -160,6 +165,9 @@ fn process_report_issue_calls(tool_calls: &[Value], backlog: &mut Vec<BacklogIte
             continue;
         }
         let input = call.get("input").cloned().unwrap_or(Value::Null);
+        if input.get("blocking").and_then(Value::as_bool).unwrap_or(false) {
+            continue;
+        }
         let title = str_field(&input, "title");
         let detail = str_field(&input, "detail");
         let severity = str_field(&input, "severity");
@@ -172,6 +180,71 @@ fn process_report_issue_calls(tool_calls: &[Value], backlog: &mut Vec<BacklogIte
         acks.push(issue_ack_text(id));
     }
     acks
+}
+
+/// Возвращает форматированные тексты только БЛОКИРУЮЩИХ `report_issue` вызовов (их не кладут в бэклог).
+#[must_use]
+fn extract_blocking_issue_reports(tool_calls: &[Value]) -> Vec<String> {
+    let mut out = Vec::new();
+    for call in tool_calls {
+        if call.get("name").and_then(Value::as_str) != Some("report_issue") {
+            continue;
+        }
+        let input = call.get("input").cloned().unwrap_or(Value::Null);
+        if !input.get("blocking").and_then(Value::as_bool).unwrap_or(false) {
+            continue;
+        }
+        let title = str_field(&input, "title");
+        let detail = str_field(&input, "detail");
+        let severity = str_field(&input, "severity");
+        out.push(format!(
+            "Title: {title}\nSeverity: {}\nDetail:\n{detail}",
+            if severity.trim().is_empty() { "unspecified" } else { severity.trim() }
+        ));
+    }
+    out
+}
+
+#[must_use]
+fn parse_prepare_handoff_input(input: &Value) -> (Vec<String>, Vec<String>, String) {
+    let arr_strings = |key: &str, max: usize| -> Vec<String> {
+        input
+            .get(key)
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .take(max)
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let files = arr_strings("files", 12);
+    let commands = arr_strings("commands", 6);
+    let notes = clean_directive(str_field(input, "notes"));
+    (files, commands, notes)
+}
+
+#[must_use]
+fn handoff_carry_is_empty(files: &[String], commands: &[String]) -> bool {
+    files.is_empty() && commands.is_empty()
+}
+
+#[must_use]
+fn format_nav_report_answer(dec: &NavDecision) -> String {
+    if !dec.ask_question.trim().is_empty() {
+        return format_navigator_question(&dec.ask_question, &dec.ask_options);
+    }
+    if !dec.directive.trim().is_empty() {
+        return format!(
+            "[Navigator answer to your report_issue (blocking) | phase: {}]\n{}",
+            dec.phase, dec.directive
+        );
+    }
+    "[Navigator answer to your report_issue (blocking)]\nNavigator reviewed your report and found no strategic redirection needed: proceed with your current goal, verify file state directly from fresh tool outputs rather than assumptions, and continue.".to_string()
 }
 
 /// Merges pending acknowledgements into the next `user` message text and clears them.
@@ -609,11 +682,12 @@ fn tools_schema() -> Vec<ToolUnion> {
         ),
         tool_def(
             "report_issue",
-            "Record an unrelated/side problem you discover into the internal task backlog WITHOUT abandoning your current task. Never runs as a shell command; you get an acknowledgement on the next turn and continue your current work.",
+            "Report a problem (never a shell command). Default blocking=false: record side issue into navigator backlog and get ack next turn without pausing. blocking=true: pause your turn and synchronously get navigator's decision in this same step (call ALONE, no shell/edit tools).",
             json!({
-                "title": {"type": "string", "description": "Short summary of the side issue."},
-                "detail": {"type": "string", "description": "Details/evidence of the issue and where you noticed it."},
-                "severity": {"type": "string", "description": "Optional severity, e.g. low, medium, high."}
+                "title": {"type": "string", "description": "Short summary of the issue."},
+                "detail": {"type": "string", "description": "Details/evidence of the issue, what happened and what you already tried."},
+                "severity": {"type": "string", "description": "Optional severity, e.g. low, medium, high."},
+                "blocking": {"type": "boolean", "description": "false (default): non-blocking backlog entry + next-turn ack. true: synchronous blocking navigator decision returned inside this same step."}
             }),
             &["title", "detail"],
         ),
@@ -704,6 +778,7 @@ struct NavJobRequest {
     original_goal: String,
     current_phase: String,
     finish_mode: bool,
+    report_mode: bool,
 }
 
 struct NavJob {
@@ -793,6 +868,12 @@ impl NavMailbox {
     /// finish slot. Any superseded finish sender is dropped (receiver resolves immediately).
     fn submit_finish_review(&self, mut req: NavJobRequest) -> oneshot::Receiver<NavDecision> {
         req.finish_mode = true;
+        self.submit_priority(req)
+    }
+
+    /// Priority slot with dedicated `oneshot` reply for arbitrary synchronous jobs
+    /// (finish reviews, blocking `report_issue` consultations, handoff reviews).
+    fn submit_priority(&self, req: NavJobRequest) -> oneshot::Receiver<NavDecision> {
         let (tx, rx) = oneshot::channel();
         if let Ok(mut slot) = self.finish_pending.lock() {
             *slot = Some(NavJob { req, reply: Some(tx) });
@@ -1096,23 +1177,23 @@ fn defer_bundled_complete(resp: &mut AgentResponse) -> bool {
 }
 
 fn assistant_history_text(out: &LlmCallOutput) -> String {
-    if !out.text.trim().is_empty() {
-        return out.text.trim().to_string();
+    let mut s = out.text.trim().to_string();
+    if !out.tool_calls.is_empty() {
+        if !s.is_empty() {
+            s.push_str("\n\n");
+        }
+        s.push_str("[Your tool calls this turn — you made these calls yourself]\n");
+        for c in &out.tool_calls {
+            let name = c.get("name").and_then(Value::as_str).unwrap_or("unknown");
+            let inp = c.get("input").cloned().unwrap_or(Value::Null);
+            let rendered = serde_json::to_string(&inp).unwrap_or_else(|_| inp.to_string());
+            let _ = writeln!(s, "- {name} {}", truncate_chars(&rendered, 16_000));
+        }
     }
-    let calls: Vec<String> = out
-        .tool_calls
-        .iter()
-        .filter_map(|c| {
-            c.get("name").and_then(Value::as_str).map(|n| {
-                let inp = c.get("input").map_or_else(|| "{}".into(), ToString::to_string);
-                format!("{n}({})", truncate_chars(&inp, 200))
-            })
-        })
-        .collect();
-    if calls.is_empty() {
+    if s.is_empty() {
         "(no output)".to_string()
     } else {
-        format!("[Tool calls] {}", calls.join("; "))
+        s
     }
 }
 
@@ -1178,29 +1259,18 @@ fn response_from_tools(out: LlmCallOutput) -> AgentResponse {
     resp
 }
 
+/// Pre-check only `EditCommand` parse status. `search` matching/uniqueness is checked by core
+/// against FRESH disk content in `apply_response` (never stale window `outputs`).
 fn check_edit_violations(
     segments: &[ParsedBlock],
-    outputs: &std::collections::HashMap<String, crate::backend::CmdOutput>,
+    _outputs: &std::collections::HashMap<String, crate::backend::CmdOutput>,
 ) -> Vec<String> {
     let mut violations = Vec::new();
     for block in segments {
-        if let BlockMode::Edit(ref cmd_opt) = block.mode {
-            if cmd_opt.is_none() {
-                violations.push(format!("edit:{} — edit command not parsed.", block.window));
-                continue;
-            }
-            let Some(output) = outputs.get(&block.window) else {
-                violations.push(format!(
-                    "edit:{} — no file output available. View the file first with a file block.",
-                    block.window
-                ));
-                continue;
-            };
-            if let Some(cmd) = cmd_opt.as_ref()
-                && let Err(e) = edit_command::validate_search_unique(cmd, &output.stdout)
-            {
-                violations.push(format!("edit:{} — {e}", block.window));
-            }
+        if let BlockMode::Edit(ref cmd_opt) = block.mode
+            && cmd_opt.is_none()
+        {
+            violations.push(format!("edit:{} — edit command not parsed.", block.window));
         }
     }
     violations
@@ -1335,12 +1405,20 @@ impl LlmAgent {
         let mut body = String::from("Tool results from executed commands:\n");
         for w in windows {
             if let Some(out) = state.outputs.get(w) {
-                let _ = writeln!(
-                    body,
-                    "\n### [{w}]\n{}\nexit {}",
-                    truncate_chars(&out.stdout, MAX_WINDOW_CHARS),
-                    out.exit_code
-                );
+                if out.stdout.trim().is_empty() {
+                    let _ = writeln!(
+                        body,
+                        "\n### [{w}]\n(command/edit completed with empty stdout, exit {})",
+                        out.exit_code
+                    );
+                } else {
+                    let _ = writeln!(
+                        body,
+                        "\n### [{w}]\n{}\nexit {}",
+                        truncate_chars(&out.stdout, MAX_WINDOW_CHARS),
+                        out.exit_code
+                    );
+                }
             } else {
                 let _ = writeln!(body, "\n### [{w}]\n(closed or produced no cached output)");
             }
@@ -1386,9 +1464,9 @@ impl LlmAgent {
         messages: &[LlmMessage],
         tools: Vec<ToolUnion>,
         max_tokens: i64,
-        force_tool: bool,
+        tool_choice: Option<ToolChoice>,
     ) -> Result<LlmCallOutput, AgentError> {
-        call_llm_with_client(&self.client, self.tui, model, messages, tools, max_tokens, force_tool).await
+        call_llm_with_client(&self.client, self.tui, model, messages, tools, max_tokens, tool_choice).await
     }
 
     /// Lazily spawns the single background navigator worker (`'static`, owns its state via
@@ -1433,6 +1511,43 @@ impl LlmAgent {
         }
     }
 
+    /// Bounded synchronous priority consultation with the background navigator worker
+    /// (used for blocking `report_issue` and empty-handoff review; never uses finish timeout policy).
+    async fn request_priority_nav(&self, req: NavJobRequest, timeout_dur: Duration) -> Option<NavDecision> {
+        let mailbox = self.ensure_nav_worker();
+        let rx = mailbox.submit_priority(req);
+        bounded_finish_wait(rx, timeout_dur).await
+    }
+
+    async fn call_prepare_handoff(&self, prep_msgs: &[LlmMessage]) -> (bool, Vec<String>, Vec<String>, String) {
+        match self
+            .call_llm(
+                &self.model,
+                prep_msgs,
+                tools_schema(),
+                self.max_tokens,
+                Some(ToolChoice::tool("prepare_handoff")),
+            )
+            .await
+        {
+            Ok(out) => {
+                for c in &out.tool_calls {
+                    if c.get("name").and_then(Value::as_str) == Some("prepare_handoff") {
+                        let inp = c.get("input").cloned().unwrap_or(Value::Null);
+                        let (files, commands, notes) = parse_prepare_handoff_input(&inp);
+                        return (true, files, commands, notes);
+                    }
+                }
+                (false, Vec::new(), Vec::new(), truncate_chars(out.text.trim(), 2_000))
+            }
+            Err(e) => {
+                warn!("prepare_handoff LLM call failed: {e}");
+                (false, Vec::new(), Vec::new(), String::new())
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     async fn prepare_driver_reset(
         &self,
         prev_history: &[LlmMessage],
@@ -1440,6 +1555,7 @@ impl LlmAgent {
         nav_summary: &str,
         backlog_snapshot: &str,
         current_task_order: &[String],
+        original_goal: &str,
         state: &State,
     ) -> Vec<LlmMessage> {
         let plan_block = format_ordered_plan_block(current_task_order);
@@ -1449,38 +1565,59 @@ impl LlmAgent {
             format!("\n\n{plan_block}")
         };
         let ask_msg = format!(
-            "[Context reset requested by navigator]\nNext task/goal after reset:\n{next_goal}\nNavigator handoff summary:\n{nav_summary}{plan_note}\n\n{backlog_snapshot}\n\nCall `prepare_handoff` tool ONCE now: pick `files` (paths like work/... to include freshly re-read in new context) and small read-only `commands` whose fresh output to include, plus `notes` (terse technical bullets on crucial pitfalls/nuances, <=100 words). Do NOT call other tools."
+            "[Context reset requested by navigator]\nNext task/goal after reset:\n{next_goal}\nNavigator handoff summary:\n{nav_summary}{plan_note}\n\n{backlog_snapshot}\n\nThis reset decision is FINAL and belongs to the navigator — do NOT refuse it, do NOT try to start from an empty context and do NOT run project commands. Call `prepare_handoff` ONCE now with non-empty `files` (paths like work/... to re-read fresh in new context), small read-only `commands` (status checks) and `notes` (terse technical bullets on verified progress/pitfalls, <=100 words)."
         );
         let mut prep_msgs = prev_history.to_vec();
         prep_msgs.push(LlmMessage::user(ask_msg));
 
-        let mut files: Vec<String> = Vec::new();
-        let mut commands: Vec<String> = Vec::new();
-        let mut driver_notes = String::new();
-        match self
-            .call_llm(&self.model, &prep_msgs, tools_schema(), self.max_tokens, false)
-            .await
-        {
-            Ok(out) => {
-                for c in &out.tool_calls {
-                    if c.get("name").and_then(Value::as_str) == Some("prepare_handoff") {
-                        let inp = c.get("input").cloned().unwrap_or(Value::Null);
-                        if let Some(arr) = inp.get("files").and_then(Value::as_array) {
-                            files = arr.iter().filter_map(Value::as_str).take(12).map(str::to_string).collect();
-                        }
-                        if let Some(arr) = inp.get("commands").and_then(Value::as_array) {
-                            commands = arr.iter().filter_map(Value::as_str).take(6).map(str::to_string).collect();
-                        }
-                        driver_notes = clean_directive(str_field(&inp, "notes"));
-                        break;
-                    }
+        let (got_tool, mut files, mut commands, mut driver_notes) = self.call_prepare_handoff(&prep_msgs).await;
+
+        if !got_tool || handoff_carry_is_empty(&files, &commands) {
+            warn!(
+                "invalid/empty handoff (got_tool={got_tool}, files={}, commands={}) — running blocking navigator handoff review",
+                files.len(),
+                commands.len()
+            );
+            let review_obs = format!(
+                "BLOCKING HANDOFF REVIEW — driver produced an INVALID or EMPTY handoff for the context reset you requested (got_prepare_handoff_tool={got_tool}, carry_files={}, carry_commands={}).\nNext goal after reset:\n{next_goal}\nYour handoff summary so far:\n{nav_summary}\n\nIn `directive` name concisely which concrete files/facts/criteria MUST be carried into the new handoff so context is NOT blind (or explicitly justify minimal carry with detailed notes). Do NOT dictate shell scripts.",
+                files.len(),
+                commands.len(),
+            );
+            let review_note = match self
+                .request_priority_nav(
+                    NavJobRequest {
+                        obs: review_obs,
+                        original_goal: original_goal.to_string(),
+                        current_phase: "verify".to_string(),
+                        finish_mode: false,
+                        report_mode: false,
+                    },
+                    FINISH_REVIEW_TIMEOUT,
+                )
+                .await
+            {
+                Some(dec) if !dec.directive.trim().is_empty() => dec.directive.trim().to_string(),
+                _ => "Select concrete non-empty `files` relevant to the next task and add specific technical `notes`.".to_string(),
+            };
+
+            prep_msgs.push(LlmMessage::assistant("[Called prepare_handoff with empty/invalid carry]"));
+            prep_msgs.push(LlmMessage::user(format!(
+                "[Navigator handoff review — empty handoff rejected]\n{review_note}\n\nCall `prepare_handoff` again now with non-empty `files` and concrete technical `notes`."
+            )));
+            let (got2, files2, commands2, notes2) = self.call_prepare_handoff(&prep_msgs).await;
+            info!(
+                "handoff retry after navigator review: got_tool={got2}, files={} (was {}), commands={} (was {})",
+                files2.len(),
+                files.len(),
+                commands2.len(),
+                commands.len()
+            );
+            if got2 || got_tool {
+                files = files2;
+                commands = commands2;
+                if !notes2.trim().is_empty() {
+                    driver_notes = notes2;
                 }
-                if driver_notes.is_empty() && !out.text.trim().is_empty() {
-                    driver_notes = truncate_chars(out.text.trim(), 2_000);
-                }
-            }
-            Err(e) => {
-                warn!("prepare_handoff LLM call failed: {e}; continuing with minimal handoff");
             }
         }
 
@@ -1492,6 +1629,21 @@ impl LlmAgent {
         };
         let backend = LocalBackend::new(cwd);
         let mut carry_body = String::new();
+        if handoff_carry_is_empty(&files, &commands) {
+            warn!("handoff still has 0 files and 0 commands after review — injecting git status/diff fallback");
+            for cmd in ["git status --short", "git diff --stat"] {
+                let out = backend.run("handoff-fallback", cmd).await;
+                let _ = writeln!(
+                    carry_body,
+                    "\n### FALLBACK FRESH CMD {cmd} (exit {})\n{}",
+                    out.exit_code,
+                    truncate_chars(&out.stdout, 15_000)
+                );
+            }
+            if driver_notes.trim().is_empty() {
+                driver_notes = "Driver gave empty notes after reset review; rely on fresh git status/diff below, carried outputs and original goal.".to_string();
+            }
+        }
         for f in &files {
             let out = backend.file(f).await;
             let _ = writeln!(
@@ -1540,7 +1692,6 @@ impl LlmAgent {
         vec![sys_msg, init_msg, handoff_msg]
     }
 }
-
 async fn call_llm_with_client(
     client: &Client,
     tui: bool,
@@ -1548,7 +1699,7 @@ async fn call_llm_with_client(
     messages: &[LlmMessage],
     tools: Vec<ToolUnion>,
     max_tokens: i64,
-    force_tool: bool,
+    tool_choice: Option<ToolChoice>,
 ) -> Result<LlmCallOutput, AgentError> {
     info!("llm: building request for model '{}'", model);
 
@@ -1570,8 +1721,8 @@ async fn call_llm_with_client(
     if !tools.is_empty() {
         params = params.tools(tools);
     }
-    if force_tool {
-        params = params.tool_choice(ToolChoice::any());
+    if let Some(tc) = tool_choice {
+        params = params.tool_choice(tc);
     }
 
     info!("llm: creating stream...");
@@ -1728,6 +1879,7 @@ impl NavWorkerRuntime {
             original_goal,
             current_phase,
             finish_mode,
+            report_mode,
         } = req;
         let fallback_messages = vec![
             LlmMessage::system(NAVIGATOR_SYSTEM_PROMPT),
@@ -1746,6 +1898,10 @@ impl NavWorkerRuntime {
             } else if finish_mode {
                 ni.history.push(LlmMessage::user(format!(
                     "## Finish review request from driver (decide finish_approved)\n{obs}"
+                )));
+            } else if report_mode {
+                ni.history.push(LlmMessage::user(format!(
+                    "## Driver BLOCKING report_issue — answer what driver should do next\n{obs}"
                 )));
             } else {
                 let step_no = ni.steps + 1;
@@ -1766,7 +1922,7 @@ impl NavWorkerRuntime {
             &messages,
             navigate_tool_schema(),
             self.max_tokens,
-            true,
+            Some(ToolChoice::any()),
         )
         .await;
 
@@ -2065,12 +2221,12 @@ impl Agent for LlmAgent {
         };
 
         if let Some((next_goal_txt, nav_sum, dec_opt)) = reset_request {
-            let prev_hist = {
+            let (prev_hist, orig_goal_for_reset) = {
                 let inner = self
                     .inner
                     .lock()
                     .map_err(|_| AgentError::Llm("driver state lock poisoned".into()))?;
-                inner.history.clone()
+                (inner.history.clone(), inner.original_goal.clone())
             };
             let backlog_snapshot = self
                 .backlog
@@ -2089,6 +2245,7 @@ impl Agent for LlmAgent {
                     &nav_sum,
                     &backlog_snapshot,
                     &current_order,
+                    &orig_goal_for_reset,
                     state,
                 )
                 .await;
@@ -2145,10 +2302,11 @@ impl Agent for LlmAgent {
             )
         };
         mailbox.submit_observation(NavJobRequest {
-            obs: nav_prompt,
+            obs: nav_prompt.clone(),
             original_goal: original_goal_for_nav.clone(),
-            current_phase: current_phase_for_nav,
+            current_phase: current_phase_for_nav.clone(),
             finish_mode: false,
+            report_mode: false,
         });
 
         let (mut messages, original_goal, phase_for_status, directive_for_status) = {
@@ -2164,28 +2322,140 @@ impl Agent for LlmAgent {
             )
         };
 
-        let out = self
-            .call_llm(&self.model, &messages, tools_schema(), self.max_tokens, false)
-            .await?;
-        let prompt_tokens = last_prompt_tokens_from_usage(out.usage);
-        if let Ok(mut inner) = self.inner.lock() {
-            inner.last_prompt_tokens = prompt_tokens;
+        let mut assistant_hist: String;
+        let mut last_prose_for_nav: String;
+        let mut resp: AgentResponse;
+        let mut report_rounds_used = 0usize;
+        let mut tail_push_assistant = true;
+
+        loop {
+            let out = self
+                .call_llm(&self.model, &messages, tools_schema(), self.max_tokens, None)
+                .await?;
+            let prompt_tokens = last_prompt_tokens_from_usage(out.usage);
+            if let Ok(mut inner) = self.inner.lock() {
+                inner.last_prompt_tokens = prompt_tokens;
+            }
+            self.record_issue_calls_into_backlog(&out.tool_calls);
+            let blocking_reports = extract_blocking_issue_reports(&out.tool_calls);
+
+            assistant_hist = assistant_history_text(&out);
+            last_prose_for_nav = out.text.clone();
+            last_prose_for_nav.push('\n');
+            last_prose_for_nav.push_str(&truncate_chars(&out.reasoning, 1_200));
+
+            if blocking_reports.is_empty() {
+                resp = response_from_tools(out);
+                info!(
+                    "llm step: driver produced {} segments (tool bridge), complete={}, task {} bytes",
+                    resp.segments.len(),
+                    resp.complete,
+                    resp.task.len()
+                );
+                messages.push(LlmMessage::assistant(assistant_hist.clone()));
+                break;
+            }
+
+            // Blocking report pauses the turn: no executable segments from this response run.
+            let mut round_resp = response_from_tools(out);
+            round_resp.segments.clear();
+            round_resp.complete = false;
+            messages.push(LlmMessage::assistant(assistant_hist.clone()));
+            if let Ok(mut inner) = self.inner.lock() {
+                inner.history.push(LlmMessage::assistant(assistant_hist.clone()));
+            }
+
+            if report_rounds_used >= MAX_BLOCKING_REPORTS_PER_STEP {
+                let limit_msg = "[Report limit for this turn reached] You already made the maximum blocking report_issue calls in this step. Proceed on the next turn with concrete verification (read fresh code, run focused tests) without immediate further report_issue calls.".to_string();
+                messages.push(LlmMessage::user(limit_msg.clone()));
+                if let Ok(mut inner) = self.inner.lock() {
+                    inner.history.push(LlmMessage::user(limit_msg));
+                }
+                tail_push_assistant = false;
+                warn!("blocking report_issue limit ({MAX_BLOCKING_REPORTS_PER_STEP}) reached inside one step");
+                resp = round_resp;
+                break;
+            }
+            report_rounds_used += 1;
+            let report_text = blocking_reports.join("\n\n---\n\n");
+            info!(
+                "driver blocking report_issue #{}: {} bytes -> synchronous priority navigator consultation",
+                report_rounds_used,
+                report_text.len()
+            );
+            if self.tui {
+                println!("\n[DRIVER BLOCKING report_issue] {}\n", truncate_chars(&report_text, 500));
+            }
+
+            let report_obs = format!(
+                "Driver explicitly called `report_issue` with `blocking: true` and is PAUSED until you answer (no commands from its report turn were executed). Give a concrete strategic decision: `direct` (approach/goal/criteria, <=50 words, no shell commands or regexes), `ask_driver` (if you need one clarification), or `reset_next_goal` + `directive` handoff summary (if clean context reset genuinely helps). Do NOT answer a blocking report with a bare silent `continue_work`.\n\nDriver's report:\n{report_text}\n\nLatest context before report:\n{nav_prompt}"
+            );
+            let verdict = self
+                .request_priority_nav(
+                    NavJobRequest {
+                        obs: report_obs,
+                        original_goal: original_goal_for_nav.clone(),
+                        current_phase: current_phase_for_nav.clone(),
+                        finish_mode: false,
+                        report_mode: true,
+                    },
+                    FINISH_REVIEW_TIMEOUT,
+                )
+                .await;
+
+            if let Some(dec) = verdict {
+                self.apply_navigator_backlog_updates(&dec.backlog_updates);
+                self.apply_task_order_to_driver(&dec.task_order);
+                if !dec.reset_next_goal.trim().is_empty() {
+                    let bsnap = self
+                        .backlog
+                        .lock()
+                        .map(|items| format_backlog_snapshot(&items))
+                        .unwrap_or_else(|_| "Backlog: (unavailable)".to_string());
+                    let torder = self
+                        .inner
+                        .lock()
+                        .map(|inner| inner.current_task_order.clone())
+                        .unwrap_or_default();
+                    let prev_hist = messages.clone();
+                    let reset_hist = self
+                        .prepare_driver_reset(
+                            &prev_hist,
+                            &dec.reset_next_goal,
+                            &dec.directive,
+                            &bsnap,
+                            &torder,
+                            &original_goal_for_nav,
+                            state,
+                        )
+                        .await;
+                    messages = reset_hist.clone();
+                    let mut inner = self
+                        .inner
+                        .lock()
+                        .map_err(|_| AgentError::Llm("driver state lock poisoned".into()))?;
+                    inner.history = reset_hist;
+                    inner.phase_start = inner.history.len();
+                    inner.last_prompt_tokens = 0;
+                    if !dec.phase.is_empty() {
+                        inner.current_phase = dec.phase.clone();
+                    }
+                    inner.last_directive = format!("Context reset approved via blocking report_issue: {}", dec.reset_next_goal);
+                } else {
+                    let answer = format_nav_report_answer(&dec);
+                    messages.push(LlmMessage::user(answer.clone()));
+                    if let Ok(mut inner) = self.inner.lock() {
+                        inner.history.push(LlmMessage::user(answer));
+                    }
+                }
+            } else {
+                let fallback_msg = "[Navigator answer to your report_issue (blocking) — no navigator reply within timeout]\nNavigator did not answer in time. Proceed conservatively using fresh file reads and focused tests on disk (not memory); keep current context and make small verifiable steps.".to_string();
+                messages.push(LlmMessage::user(fallback_msg.clone()));
+                if let Ok(mut inner) = self.inner.lock() {
+                    inner.history.push(LlmMessage::user(fallback_msg));
+                }
+            }
         }
-        self.record_issue_calls_into_backlog(&out.tool_calls);
-        let assistant_hist = assistant_history_text(&out);
-        let mut last_prose_for_nav = out.text.clone();
-        last_prose_for_nav.push('\n');
-        last_prose_for_nav.push_str(&truncate_chars(&out.reasoning, 1_200));
-
-        let mut resp = response_from_tools(out);
-        info!(
-            "llm step: driver produced {} segments (tool bridge), complete={}, task {} bytes",
-            resp.segments.len(),
-            resp.complete,
-            resp.task.len()
-        );
-
-        messages.push(LlmMessage::assistant(assistant_hist.clone()));
 
         for _attempt in 1..=MAX_RETRIES {
             let edit_violations = check_edit_violations(&resp.segments, &state.outputs);
@@ -2206,7 +2476,7 @@ impl Agent for LlmAgent {
             messages.push(LlmMessage::user(complaint));
 
             let re_out = self
-                .call_llm(&self.model, &messages, tools_schema(), self.max_tokens, false)
+                .call_llm(&self.model, &messages, tools_schema(), self.max_tokens, None)
                 .await?;
             let re_prompt_tokens = last_prompt_tokens_from_usage(re_out.usage);
             if let Ok(mut inner) = self.inner.lock() {
@@ -2267,6 +2537,7 @@ impl Agent for LlmAgent {
                         original_goal: original_goal_for_nav,
                         current_phase: "verify".to_string(),
                         finish_mode: true,
+                        report_mode: false,
                     },
                     FINISH_REVIEW_TIMEOUT,
                 )
@@ -2312,7 +2583,9 @@ impl Agent for LlmAgent {
             inner.pending_windows = pending_windows;
             inner.last_driver_prose = truncate_chars(&last_prose_for_nav, 2_000);
             inner.last_driver_actions = assistant_hist.clone();
-            inner.history.push(LlmMessage::assistant(assistant_hist));
+            if tail_push_assistant {
+                inner.history.push(LlmMessage::assistant(assistant_hist));
+            }
         }
 
         Ok(resp)
@@ -2392,9 +2665,14 @@ mod tests {
     }
 
     #[test]
-    fn test_check_edit_violations_text_mismatch() {
+    fn test_check_edit_violations_delegates_match_to_fresh_disk() {
         let cmd = edit_command::parse_edit_command(
-            "<<'SEARCH'\nwrong line\nSEARCH\n<<'REPLACE'\nREPLACED\nREPLACE",
+            "<<'SEARCH'
+wrong line
+SEARCH
+<<'REPLACE'
+REPLACED
+REPLACE",
         )
         .unwrap();
         let segments = vec![ParsedBlock {
@@ -2404,17 +2682,56 @@ mod tests {
             prose: None,
             dashboard: false,
         }];
-        let mut outputs = std::collections::HashMap::new();
-        outputs.insert(
-            "main.rs".into(),
-            crate::backend::CmdOutput {
-                exit_code: 0,
-                stdout: "line one\nline two\nline three\n".into(),
-            },
-        );
-        let violations = check_edit_violations(&segments, &outputs);
-        assert_eq!(violations.len(), 1);
-        assert!(violations[0].contains("wrong line"));
+        let outputs = std::collections::HashMap::new();
+        assert!(check_edit_violations(&segments, &outputs).is_empty(), "core validates search on fresh disk, not window cache");
+    }
+
+    #[test]
+    fn test_assistant_history_text_keeps_calls_with_prose() {
+        let long_search = "x".repeat(600);
+        let out = LlmCallOutput {
+            text: "Applying fix".into(),
+            reasoning: String::new(),
+            tool_calls: vec![json!({"name": "edit", "input": {"path": "work/a.rs", "search": long_search, "replace": "y"}})],
+            usage: LlmUsage::default(),
+        };
+        let hist = assistant_history_text(&out);
+        assert!(hist.contains("Applying fix"));
+        assert!(hist.contains(&long_search));
+        assert!(hist.contains("you made these calls yourself"));
+    }
+
+    #[test]
+    fn test_blocking_report_issue_split_from_backlog() {
+        let calls = vec![
+            json!({"name": "report_issue", "input": {"title": "Side bug", "detail": "details"}}),
+            json!({"name": "report_issue", "input": {"title": "Blocked on edit", "detail": "disk differs", "blocking": true}}),
+        ];
+        let mut backlog: Vec<BacklogItem> = Vec::new();
+        let acks = process_report_issue_calls(&calls, &mut backlog);
+        assert_eq!(backlog.len(), 1);
+        assert_eq!(acks.len(), 1);
+        let blocking = extract_blocking_issue_reports(&calls);
+        assert_eq!(blocking.len(), 1);
+        assert!(blocking[0].contains("disk differs"));
+
+        let out = LlmCallOutput {
+            text: String::new(),
+            reasoning: String::new(),
+            tool_calls: calls,
+            usage: LlmUsage::default(),
+        };
+        assert_eq!(response_from_tools(out).segments.len(), 0);
+    }
+
+    #[test]
+    fn test_parse_prepare_handoff_input_and_empty_rule() {
+        let (f, c, n) = parse_prepare_handoff_input(&json!({"files": [" work/src/x.rs "], "commands": [], "notes": "note"}));
+        assert_eq!(f, vec!["work/src/x.rs".to_string()]);
+        assert_eq!(c.len(), 0);
+        assert!(!n.is_empty());
+        assert!(!handoff_carry_is_empty(&f, &c));
+        assert!(handoff_carry_is_empty(&[], &[]), "0 files and 0 commands is empty even with notes");
     }
 
     #[test]
@@ -2662,6 +2979,7 @@ mod tests {
             original_goal: "goal".into(),
             current_phase: "implement".into(),
             finish_mode,
+            report_mode: false,
         }
     }
 
