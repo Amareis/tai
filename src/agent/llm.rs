@@ -103,6 +103,7 @@ struct DriverInner {
     backlog: Vec<BacklogItem>,
     next_backlog_id: usize,
     pending_acks: Vec<String>,
+    last_call_receipt: String,
     phase_start: usize,
     current_phase: String,
     last_directive: String,
@@ -408,24 +409,44 @@ fn defer_bundled_complete(resp: &mut AgentResponse) -> bool {
 }
 
 fn assistant_history_text(out: &LlmCallOutput) -> String {
-    let mut s = out.text.trim().to_string();
-    if !out.tool_calls.is_empty() {
-        if !s.is_empty() {
-            s.push_str("\n\n");
-        }
-        s.push_str("[Your tool calls this turn — you made these calls yourself]\n");
-        for c in &out.tool_calls {
-            let name = c.get("name").and_then(Value::as_str).unwrap_or("unknown");
-            let inp = c.get("input").cloned().unwrap_or(Value::Null);
-            let rendered = serde_json::to_string(&inp).unwrap_or_else(|_| inp.to_string());
-            let _ = writeln!(s, "- {name} {}", truncate_chars(&rendered, 16_000));
-        }
+    let text = out.text.trim();
+    if !text.is_empty() {
+        return text.to_string();
     }
-    if s.is_empty() {
+    if out.tool_calls.is_empty() {
         "(no output)".to_string()
     } else {
-        s
+        format!("Requested {} native tool call(s) from the harness.", out.tool_calls.len())
     }
+}
+
+#[must_use]
+fn build_driver_turn_receipt(tool_calls: &[Value]) -> String {
+    if tool_calls.is_empty() {
+        return "Harness receipt: your previous turn emitted NO native tool calls (text only). Use native tool calls (exec, edit, file, etc.), never plain-text call syntax.".to_string();
+    }
+    let mut items = Vec::new();
+    for c in tool_calls {
+        let name = c.get("name").and_then(Value::as_str).unwrap_or("unknown");
+        let inp = c.get("input").cloned().unwrap_or(Value::Null);
+        let detail = match name {
+            "exec" | "watch" | "close" => format!("title={:?}", truncate_chars(&str_field(&inp, "title"), 80)),
+            "file" | "edit" | "write" => format!("path={:?}", truncate_chars(&str_field(&inp, "path"), 100)),
+            "report_issue" => format!("internal title={:?}", truncate_chars(&str_field(&inp, "title"), 80)),
+            "prepare_handoff" => "internal handoff selector".to_string(),
+            _ => String::new(),
+        };
+        if detail.is_empty() {
+            items.push(name.to_string());
+        } else {
+            items.push(format!("{name} ({detail})"));
+        }
+    }
+    let mut out = format!("Harness receipt — your previous turn native tool calls: {}.", items.join(", "));
+    if tool_calls.iter().any(|c| c.get("name").and_then(Value::as_str) == Some("prepare_handoff")) {
+        out.push_str(" Note: prepare_handoff outside an active navigator reset request is a no-op and returns no command output.");
+    }
+    out
 }
 
 #[must_use]
@@ -633,6 +654,7 @@ impl LlmAgent {
                 backlog: Vec::new(),
                 next_backlog_id: 1,
                 pending_acks: Vec::new(),
+                last_call_receipt: String::new(),
                 phase_start: 0,
                 current_phase: "explore".into(),
                 last_directive: String::new(),
@@ -1081,7 +1103,7 @@ impl LlmAgent {
                 prep_msgs,
                 tools_schema(),
                 self.max_tokens,
-                Some(ToolChoice::tool("prepare_handoff")),
+                Some(ToolChoice::any()),
             )
             .await
         {
@@ -1171,7 +1193,7 @@ impl LlmAgent {
         let mut carry_body = String::new();
         if files.is_empty() && commands.is_empty() {
             warn!("handoff still has 0 files and 0 commands after review — injecting deterministic git status/diff fallback");
-            for cmd in ["git status --short", "git diff --stat"] {
+            for cmd in ["cd work && git status --short", "cd work && git diff --stat"] {
                 let out = backend.run("handoff-fallback", cmd).await;
                 let _ = writeln!(
                     carry_body,
@@ -1274,6 +1296,10 @@ impl Agent for LlmAgent {
                     }
                 }
                 let mut results_msg = Self::render_results_message(state, &uniq_windows);
+                if !inner.last_call_receipt.is_empty() {
+                    results_msg = format!("{}\n\n{results_msg}", inner.last_call_receipt);
+                    inner.last_call_receipt.clear();
+                }
                 if !inner.pending_acks.is_empty() {
                     results_msg.push_str("\n\nNavigator backlog acks:\n");
                     for ack in inner.pending_acks.drain(..) {
@@ -1369,11 +1395,13 @@ impl Agent for LlmAgent {
         let mut resp: AgentResponse;
         let mut report_rounds_used = 0usize;
         let mut tail_push_assistant = true;
+        let mut final_receipt: String;
 
         loop {
             let out = self
                 .call_llm(&self.model, &messages, tools_schema(), self.max_tokens, None)
                 .await?;
+            final_receipt = build_driver_turn_receipt(&out.tool_calls);
             assistant_hist = assistant_history_text(&out);
             last_prose_for_nav = out.text.clone();
             last_prose_for_nav.push('\n');
@@ -1581,6 +1609,7 @@ impl Agent for LlmAgent {
             inner.pending_windows = pending_windows;
             inner.last_driver_prose = truncate_chars(&last_prose_for_nav, 2_000);
             inner.last_driver_actions = assistant_hist.clone();
+            inner.last_call_receipt = final_receipt;
             if tail_push_assistant {
                 inner.history.push(LlmMessage::assistant(assistant_hist));
             }
@@ -1596,24 +1625,23 @@ mod tests {
     use crate::types::{BlockMode, ParsedBlock};
 
     #[test]
-    fn test_assistant_history_text_keeps_tool_calls_alongside_prose() {
-        let long_search = "x".repeat(600);
+    fn test_assistant_history_text_prose_and_user_receipt() {
         let out = LlmCallOutput {
             text: "Applying fix to llm.rs".to_string(),
             reasoning: String::new(),
             tool_calls: vec![json!({
                 "name": "edit",
-                "input": {"path": "work/src/agent/llm.rs", "search": long_search, "replace": "y"}
+                "input": {"path": "work/src/agent/llm.rs", "search": "foo", "replace": "y"}
             })],
         };
-        let hist = assistant_history_text(&out);
-        assert!(hist.contains("Applying fix to llm.rs"));
-        assert!(hist.contains("you made these calls yourself"));
-        assert!(hist.contains("- edit "));
-        assert!(hist.contains(&long_search), "long edit search text must not be truncated to 200 chars");
+        assert_eq!(assistant_history_text(&out), "Applying fix to llm.rs");
+        let receipt = build_driver_turn_receipt(&out.tool_calls);
+        assert!(receipt.contains("edit (path="));
+        assert!(receipt.contains("work/src/agent/llm.rs"));
 
         let empty = LlmCallOutput { text: "  ".into(), reasoning: String::new(), tool_calls: Vec::new() };
         assert_eq!(assistant_history_text(&empty), "(no output)");
+        assert!(build_driver_turn_receipt(&[]).contains("NO native tool calls"));
     }
 
     #[test]
