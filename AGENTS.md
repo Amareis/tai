@@ -100,32 +100,41 @@ What should I do next?
 
 ### Tool bridge и CLM-цикл с фазовым навигатором (`src/agent/llm.rs`)
 
-Драйвер `LlmAgent` вызывает модель с нативными Anthropic-инструментами (`exec`, `watch`, `file`, `close`, `ask`, `write`, `edit`, `task_complete`) и превращает их `tool_use`-вызовы напрямую в `ParsedBlock`/`AgentResponse` (минуя heredoc для `write`/`edit`), потому что Kimi K3.x на coding-эндпоинте обрезает текстовый ответ на спец-токене нативного tool call, если `tools` не объявлены.
+Драйвер `LlmAgent` вызывает модель с нативными Anthropic-инструментами (`exec`, `watch`, `file`, `close`, `ask`, `write`, `edit`, `report_issue`, `prepare_handoff`, `task_complete`) и превращает их `tool_use`-вызовы напрямую в `ParsedBlock`/`AgentResponse` (минуя heredoc для `write`/`edit`), потому что Kimi K3.x на coding-эндпоинте обрезает текстовый ответ на спец-токене нативного tool call, если `tools` не объявлены.
 
 Драйвер работает в **непрерывном агентском цикле**: `driver_history` (обычные assistant/user сообщения) хранится внутри `LlmAgent` между тиками и не собирается заново из окон. Исходная задача (`original_goal`) фиксируется на первом шаге и не затирается.
 
-Перед каждым ответом драйвера вызывается **стейтфул навигатор-директор фаз** (модель задаётся `TAI_NAVIGATOR_MODEL`, по умолчанию модель драйвера; рекомендуется `k3.1-pro`) — он ведёт свою непрерывную историю наблюдений (`nav_inner.history`, на вход подаётся только дельта: сводка/рассуждения драйвера, его вызовы и превью результатов, а также поле `state_note` — накапливаемая стратегическая память) и возвращает структурированный вызов инструмента `navigate`:
-Три инструмента навигатора (фиксированный список):
+**Стейтфул фоновый навигатор** (модель задаётся `TAI_NAVIGATOR_MODEL`, по умолчанию модель драйвера; рекомендуется `k3.1-pro`):
+- Обычные ходы НЕ блокируются навигатором: `ensure_nav_worker` лениво (`OnceLock`) поднимает один фоновый `tokio::spawn` воркер с клонированным `anthropic::Client` и своей историей `nav_inner` (`'static`). Воркер общается с `step()` через `NavMailbox`: драйвер шлёт наблюдения в коалесцирующий слот `pending` (новое перезаписывает непрочитанное, `Notify` без busy-loop), готовые `NavDecision` складываются в FIFO-очередь `decisions`, которую `step()` дрейнит неблокирующе на границе хода. Все мутации `driver_history` делаются только в `step()` — воркер физически не имеет ссылки на `DriverInner`.
+- Синхронные точки (с ограниченным ожиданием) идут через **приоритетный слот `finish_pending`** и выделенный `oneshot` ответ (`submit_priority` / `request_priority_nav`): финиш-ревью, блокирующий `report_issue` и сверка пустого хэндоффа.
+- Навигатор ведёт непрерывную историю наблюдений (на вход идёт дельта: проза/рассуждения драйвера, вызовы инструментов, превью результатов, снапшот бэклога, реальные метрики контекста драйвера и свои `nav_context_tokens`/`nav_context_pct`, `state_note`, `ask_streak`). Три инструмента навигатора (статический список):
 - `continue_work` — «просто продолжай» (дефолт, когда драйвер идёт верно): драйверу **не отправляется ничего**, он получает только свежие результаты своих инструментов. Опционально несёт `fold_summary` и `state_note`.
 - `ask_driver` — сократический вопрос критика (`question` + опционально 2–3 идеи-альтернативы в `options` без shell-команд и готового вердикта). Предпочтителен при сомнении/подозрении на дрейф: драйвер проверяет код/тесты, кратко отвечает и решает сам (может выбрать свой вариант). В наблюдение навигатору передаётся `Consecutive ask_driver streak` — не более 3 подряд по одному вопросу, дальше `reset_next_goal` или один узкий `direct`.
 - `direct` — редкая корректирующая/фазовая директива (`phase` + `directive`): смена подтверждённого этапа, отказ финиша по критериям или принудительный критерий после застоя.
 
-В обоих есть `fold_summary`: структурированный итог завершённого эпизода (`Summary, Evidence, Artifacts, Side effects, Open issues, Lessons`) — система склеивает (`apply_fold`) спан текущей фазы в `driver_history` в один узел, оставляя последние результаты сырыми (CLM-подход).
+В этих инструментах есть `fold_summary`, а также поля `state_note`, `reset_next_goal`, `phase_chain_summary`, `backlog_updates` и `task_order`: структурированный итог завершённого эпизода (`Summary, Evidence, Artifacts, Side effects, Open issues, Lessons`) — система склеивает (`apply_fold`) спан текущей фазы в `driver_history` в один узел, оставляя последние результаты сырыми (CLM-подход).
 
-Завершение сессии (`task_complete`):
+Завершение сессии (`task_complete`) — синхронный гейт (`request_finish_review` -> `finish_mode` в `run_job` с `finish_approved`):
 - запрещено вместе с другими командами (`defer_bundled_complete` сбрасывает `complete`, если есть сегменты — команды сначала исполняются);
-- перед выходом из цикла проходит **навигаторскую проверку** (`finish_mode` в `run_navigator` с `finish_approved`): если навигатор не одобрил (`finish_approved=false` или `direct` с причиной), `complete` сбрасывается, а блокеры уходят драйверу в контекст как `[Navigator review — finish not approved]`.
+- `step()` ждёт вердикт воркера с `tokio::time::timeout` (`FINISH_REVIEW_TIMEOUT`, 90 с); если навигатор не одобрил (`finish_approved=false` или таймаут по политике), `complete` сбрасывается и блокеры уходят драйверу как `[Navigator review — finish not approved]`;
+- политика таймаута финиша fail-closed-once (`finish_timeout_decision`): первый таймаут подряд — отказ с просьбой перепроверить, второй подряд — одобрение (чтобы мёртвый воркер не заблокировал выход навсегда; любой ответ сбрасывает счётчик). В победном Run 3 этот гейт отклонил 3 преждевременных финиша перед одобрением.
+
+**Дополнительные механизмы (T1–T5 догфуда):**
+- **Бэклог (`BacklogItem { id, title, detail, status }`, `BacklogStatus { Queued, Active, Done }`)** в `LlmAgent.backlog` (`Arc<Mutex<...>>`); навигаторские `backlog_updates` (`{id, status}`) и `task_order` применяются в `step()` к бэклогу и `DriverInner.current_task_order`. Снапшот бэклога и `current_task_order` идут и в наблюдения навигатора, и в ресет-хэндофф (`Ordered execution plan (from code recon): ...`). Политика `task_order` в `NAVIGATOR_SYSTEM_PROMPT` требует сначала разведку в `explore` без правок, потом порядок по зависимостям.
+- **Реальные токены контекста (`LlmUsage`)**: `call_llm` возвращает usage из `MessageStart`/`MessageDelta` и логирует `llm usage: ...` для каждого вызова (включая воркер). `DriverInner.last_prompt_tokens = input_tokens + cache_read_input_tokens` последнего вызова драйвера; лимит `TAI_DRIVER_MAX_TOKENS` (дефолт 262 144), в наблюдении навигатора — `driver_context_tokens`, `driver_max_context_tokens`, `context_pct` (`compute_context_pct` безопасен при max=0). Хард-гард контекста при 75% (`HARD_CONTEXT_GUARD_PCT`) инициирует ресет без ожидания навигатора.
+- **Контекст самого навигатора**: в наблюдение передаются его реальные `nav_context_tokens` (usage последнего вызова воркера), `nav_max_context_tokens` (`TAI_NAV_MAX_TOKENS`, дефолт 262 144) и `nav_context_pct` с подсказкой делать `phase_chain_summary`.
 
 Команды в `LocalBackend` ограничены таймаутом `TAI_CMD_TIMEOUT_SEC` (по умолчанию 240 с): `tokio::process::Command` с `kill_on_drop(true)` + `tokio::time::timeout`, при истечении команда убивается и возвращает `exit 124` вместо бесконечного зависания агента.
 
 **Статичный список инструментов и ресет с пересевом (`reset_next_goal` + `prepare_handoff`):**
-- Список инструментов драйвера (`tools_schema()`, включая `prepare_handoff`) и системный промпт НЕ меняются между тиками — `tools` и `system` идут в начале запроса, их изменение сбрасывало бы prefix-кэш с начала. Навигаторские инструменты (`continue_work`, `direct`) тоже фиксированы.
-- Если навигатор передаёт непустой `reset_next_goal`, `LlmAgent` делает ресет с пересевом (`prepare_driver_reset`): драйвер **принудительно** (`ToolChoice::tool("prepare_handoff")`) вызывает `prepare_handoff` с `files`, `commands` и `notes` -> ядро перечитывает их **свежими** через `LocalBackend` в `state.workspace` -> полностью заменяет `driver_history` на `[system, исходное первое user-сообщение (неизменно, для prefix-кэша), новый handoff с заметками и свежими carry-окнами]`. Старая история сохранена в `.session/` на диске. Решение о ресете принимает только навигатор (в промпте драйвера явно запрещено самостоятельно «начинать с чистого листа»). Если драйвер вернул пустой/битый хэндофф, делается **блокирующая сверка с навигатором** (`run_navigator` по той же сессии навигатора) и повторный запрос `prepare_handoff`; если и после этого carry пуст — добавляются свежие `git status --short` и `git diff --stat`.
+- Список инструментов драйвера (`tools_schema()`, включая `prepare_handoff`) и системный промпт НЕ меняются между тиками — `tools` и `system` идут в начале запроса, их изменение сбрасывало бы prefix-кэш с начала. Навигаторские инструменты (`continue_work`, `direct`, `ask_driver`) тоже фиксированы.
+- Если навигатор передаёт непустой `reset_next_goal`, `LlmAgent` делает ресет с пересевом (`prepare_driver_reset`): драйвер **принудительно** (`ToolChoice::any()` — обязан вызвать инструмент, но совместим с включённым thinking на Kimi) вызывает `prepare_handoff` с `files`, `commands` и `notes` -> ядро перечитывает их **свежими** через `LocalBackend` в `state.workspace` -> полностью заменяет `driver_history` на `[system, исходное первое user-сообщение (неизменно, для prefix-кэша), новый handoff с заметками и свежими carry-окнами]`. Старая история сохранена в `.session/` на диске. Решение о ресете принимает только навигатор (в промпте драйвера явно запрещено самостоятельно «начинать с чистого листа»). Если драйвер вернул пустой/битый хэндофф, делается **блокирующая сверка с навигатором** через приоритетный `oneshot` слот воркера (`request_priority_nav`) и повторный `prepare_handoff`; если и после этого carry пуст (`0` файлов и `0` команд) — добавляются свежие `cd work && git status --short` и `cd work && git diff --stat`.
 - Единый инструмент драйвера `report_issue(title, detail, severity?, blocking?)` (НИКОГДА не становится `ParsedBlock`/шелл-командой):
-  - `blocking: false` (по умолчанию) — побочная проблема записывается в бэклог драйвера (`BacklogItem` с инкрементным `id` с 1) и возвращается ack в `user`-сообщении следующего тика, драйвер продолжает работу без остановки;
-  - `blocking: true` — **блокирующий** репорт навигатору при настоящем застое/путанице (драйвер зовёт его в одиночку, команды из этого ответа не исполняются): `step()` синхронно вызывает `run_navigator` в ту же историю навигатора и возвращает решение драйверу **внутри того же `step`** (навигатор может дать `direct`, `ask_driver` или подтвердить `reset_next_goal` — тогда сразу делается ресет). Максимум 2 блокирующих раунда за один `step`, дальше лимит-сообщение.
+  - `blocking: false` (по умолчанию) — побочная проблема записывается в общий бэклог `LlmAgent` (`BacklogItem` со статусом `Queued` и `id` с 1) и возвращается ack в `user`-сообщении следующего тика, драйвер продолжает работу без остановки;
+  - `blocking: true` — **блокирующий** репорт навигатору при настоящем застое/путанице (драйвер зовёт его в одиночку, команды из этого ответа не исполняются): `step()` синхронно зовёт воркер через приоритетный `oneshot` слот (`report_mode` в `NavJobRequest`, ответ в истории навигатора с заголовком `## Driver BLOCKING report_issue`) и возвращает решение драйверу **внутри того же `step`** (навигатор может дать `direct`, `ask_driver` или подтвердить `reset_next_goal` — тогда сразу делается ресет). Максимум 2 блокирующих раунда за один `step`, дальше лимит-сообщение.
 - Атрибуция вызовов инструментов: `assistant`-сообщения в `driver_history` хранят только реальную прозу ассистента (без JSON-шаблонов вызовов — модель имитировала такие шаблоны и писала псевдо-вызовы текстом), а фактический чек-лист своих прошлых вызовов (`Harness receipt — your previous turn native tool calls: ...` с `title`/`path`) добавляется в следующее `user`-сообщение с результатами. Запрос `prepare_handoff` использует `ToolChoice::any()` (конкретный `ToolChoice::tool` на Kimi эндпоинте с включённым thinking даёт HTTP 400 `incompatible with thinking enabled`).
 - У самого навигатора поле `phase_chain_summary` схлопывает (`apply_nav_chain_fold`) его старые наблюдения между `history[0..2]` (неизменный префикс) и последними 8 сообщениями; автоматической отсечки по числу сообщений нет.
+- **Inline recovery от thinking-only обрезов**: если стрим драйвера завершился с `0` текста и `0` tool_calls (обрезан по `max_tokens` внутри reasoning), ответ не попадает в `driver_history` — `call_driver_with_recovery` делает до 3 ретраев внутри того же `step()` с `ToolChoice::any()` и инструкцией вызвать один маленький инструмент сразу.
 - В промптах драйвера и навигатора задан плотный «терсный» технический стиль (короткие фрагменты, пути/флаги/номера строк, стрелки `->`, лимиты слов на поля) без сокращения смысловой точности.
 
 ## Структура проекта
@@ -141,7 +150,7 @@ src/
 │   └── test_agent.rs    # TestAgent — пошаговая проверка для E2E тестов
 ├── backend/
 │   ├── mod.rs           # Backend trait, CmdOutput
-│   └── local.rs         # LocalBackend — bash -c через duct
+│   └── local.rs         # LocalBackend — tokio::process::Command (bash -c с таймаутом)
 ├── core/
 │   └── mod.rs           # Server — tick loop, apply_response, persistence
 ├── session/
@@ -177,13 +186,13 @@ src/
   - Ещё `fn as_any(&self) -> Option<&dyn Any>` (для `TestAgent` в тестах)
 - **`Backend`** (`backend/mod.rs`) — `async fn run(&self, title: &str, command: &str) -> CmdOutput`
   - Дефолтный метод: `async fn file(&self, title: &str) -> CmdOutput` (через `awk` с нумерацией)
-  - Реализация: `LocalBackend` (bash через duct)
+  - Реализация: `LocalBackend` (`tokio::process::Command` с `kill_on_drop` и таймаутом)
 
 ## Зависимости
 
-Основные: `tokio`, `anthropic` (официальный SDK, Messages API + streaming), `duct` (shell), `clap` (CLI), `tracing` + `tracing-subscriber`, `serde` + `serde_json`, `toml`, `uuid`, `async-trait`, `futures-util`, `thiserror`, `dotenv`.
+Основные: `tokio` (async runtime, процессы, каналы), `anthropic` (официальный SDK 0.5, Messages API + streaming, rustls), `clap` (CLI), `tracing` + `tracing-subscriber`, `serde` + `serde_json`, `toml`, `uuid`, `async-trait`, `futures-util`, `thiserror`, `dotenv`.
 
-Конфигурация LLM через `.env`: `ANTHROPIC_API_KEY`, `ANTHROPIC_BASE_URL` (например, `https://api.kimi.com/coding`), `OPENAI_MODEL` (имя модели), опционально `TAI_MAX_TOKENS` (дефолт 16384).
+Конфигурация LLM через `.env`: `ANTHROPIC_API_KEY`, `ANTHROPIC_BASE_URL` (например, `https://api.kimi.com/coding`), `OPENAI_MODEL` (имя модели), опционально `TAI_MAX_TOKENS` (дефолт 16384), `TAI_NAVIGATOR_MODEL`, `TAI_DRIVER_MAX_TOKENS`, `TAI_NAV_MAX_TOKENS`, `TAI_CMD_TIMEOUT_SEC`.
 
 Clippy: pedantic, panic/indexing/unwrap/expect — deny. Конфиг в `Cargo.toml` (`[lints.clippy]`) и `clippy.toml` (разрешения для тестов). Просто `cargo clippy`, без флагов.
 
@@ -200,3 +209,10 @@ cargo clippy                                 # проверить без фик�
 - **Контекстное окно управляется явно.** Модель решает, что читать и выполнять.
 - **Никаких спекуляций.** Результат команды — только на следующем тике.
 - **Память один тик.** Только предыдущий ответ доступен агенту.
+
+## Финальные фиксы харнесса (Run 3)
+
+- `assistant` история драйвера хранит только прозу; receipts прошлых native tool calls передаются в следующем `user`-сообщении (защита от имитации текстовых вызовов).
+- `prepare_handoff` вызывается с `ToolChoice::any()` (не `ToolChoice::tool` — на Kimi с thinking это HTTP 400), пустой carry (0 файлов и 0 команд) проходит блокирующий ревью навигатором через приоритетный `oneshot` слот и повторный запрос, фолбэк — `cd work && git status/diff`.
+- `Edit` читает свежий диск и возвращает компактный diff-отчёт; `report_issue` имеет режим `blocking: true` (синхронная приоритетная консультация навигатора внутри `step`, команды из репорт-ответа не исполняются).
+- Навигатор получает в каждом наблюдении свои реальные `nav_context_tokens`, `nav_max_context_tokens` (`TAI_NAV_MAX_TOKENS`, дефолт 262144), `nav_context_pct` и просит фолдить `phase_chain_summary` при росте процента.
