@@ -82,7 +82,7 @@ Phases meaning (milestones, not micro-instructions):
 
 Context folding (`fold_summary`):
 Use `fold_summary` ONLY to record an ALREADY completed, verified span — never push driver to close a phase just so you can fold. Format: dense facts (Summary, Evidence, Artifacts, Side effects, Open issues, Lessons), <=150 words.
-For YOUR OWN observation history hygiene: when completed phase chains accumulate or your observation span grows large (~40+ messages), pass `phase_chain_summary` (structured tree of completed phases + global checklist + current `task_order` progress) so your older observation messages fold into one node. Do not leave your history growing indefinitely.
+For YOUR OWN observation history hygiene: observe `nav_context_tokens` / `nav_context_pct` in each observation — when `nav_context_pct` exceeds ~25% or completed phase chains accumulate, pass `phase_chain_summary` (structured tree of completed phases + global checklist + current `task_order` progress) so your older observation messages fold into one node. Do not leave your history growing indefinitely.
 
 You have PERSISTENT STATE (`nav` history, earlier decisions, `state_note`): do not re-litigate settled facts or flip strategy without new evidence. `state_note` <=60 words tracks confirmed facts, verified criteria and open risks.
 
@@ -231,6 +231,19 @@ fn parse_prepare_handoff_input(input: &Value) -> (Vec<String>, Vec<String>, Stri
 #[must_use]
 fn handoff_carry_is_empty(files: &[String], commands: &[String]) -> bool {
     files.is_empty() && commands.is_empty()
+}
+
+#[must_use]
+fn format_nav_self_stats(last_nav_tokens: u64, max_nav_tokens: u64, nav_hist_msgs: usize) -> String {
+    if last_nav_tokens == 0 {
+        return format!(
+            "- Navigator own context: nav_context_tokens=0 (before first nav call), nav_max_context_tokens={max_nav_tokens}, nav_context_pct=0%, nav_history_messages={nav_hist_msgs}. Manage your own context with phase_chain_summary when spans complete."
+        );
+    }
+    let pct = compute_context_pct(last_nav_tokens, max_nav_tokens);
+    format!(
+        "- Navigator own context: nav_context_tokens={last_nav_tokens} (real last nav prompt), nav_max_context_tokens={max_nav_tokens}, nav_context_pct={pct}%, nav_history_messages={nav_hist_msgs}. When nav_context_pct grows above ~25% or completed phase chains accumulate, include `phase_chain_summary` to fold your own older observations."
+    )
 }
 
 #[must_use]
@@ -575,6 +588,7 @@ struct DriverInner {
     last_driver_actions: String,
     pending_windows: Vec<String>,
     pending_acks: Vec<String>,
+    last_call_receipt: String,
     last_prompt_tokens: u64,
     current_task_order: Vec<String>,
 }
@@ -583,6 +597,7 @@ struct NavInner {
     initialized: bool,
     steps: usize,
     history: Vec<LlmMessage>,
+    last_prompt_tokens: u64,
     last_state_note: String,
     ask_streak: usize,
 }
@@ -598,6 +613,7 @@ pub struct LlmAgent {
     nav_inner: Arc<Mutex<NavInner>>,
     backlog: Arc<Mutex<Vec<BacklogItem>>>,
     max_context_tokens: u64,
+    nav_max_context_tokens: u64,
     nav_worker: OnceLock<NavWorkerHandle>,
     consecutive_finish_timeouts: AtomicU32,
 }
@@ -1177,24 +1193,46 @@ fn defer_bundled_complete(resp: &mut AgentResponse) -> bool {
 }
 
 fn assistant_history_text(out: &LlmCallOutput) -> String {
-    let mut s = out.text.trim().to_string();
-    if !out.tool_calls.is_empty() {
-        if !s.is_empty() {
-            s.push_str("\n\n");
-        }
-        s.push_str("[Your tool calls this turn — you made these calls yourself]\n");
-        for c in &out.tool_calls {
-            let name = c.get("name").and_then(Value::as_str).unwrap_or("unknown");
-            let inp = c.get("input").cloned().unwrap_or(Value::Null);
-            let rendered = serde_json::to_string(&inp).unwrap_or_else(|_| inp.to_string());
-            let _ = writeln!(s, "- {name} {}", truncate_chars(&rendered, 16_000));
-        }
+    let text = out.text.trim();
+    if !text.is_empty() {
+        return text.to_string();
     }
-    if s.is_empty() {
+    if out.tool_calls.is_empty() {
         "(no output)".to_string()
     } else {
-        s
+        format!("Requested {} native tool call(s) from the harness.", out.tool_calls.len())
     }
+}
+
+/// Factual user-side receipt of what native tools the driver called on the previous turn.
+/// Placed in the NEXT user message (never assistant role) so the model does not imitate a text call syntax.
+#[must_use]
+fn build_driver_turn_receipt(tool_calls: &[Value]) -> String {
+    if tool_calls.is_empty() {
+        return "Harness receipt: your previous turn emitted NO native tool calls (text only). Use native tool calls (exec, edit, file, etc.), never plain-text call syntax.".to_string();
+    }
+    let mut items = Vec::new();
+    for c in tool_calls {
+        let name = c.get("name").and_then(Value::as_str).unwrap_or("unknown");
+        let inp = c.get("input").cloned().unwrap_or(Value::Null);
+        let detail = match name {
+            "exec" | "watch" | "close" => format!("title={:?}", truncate_chars(&str_field(&inp, "title"), 80)),
+            "file" | "edit" | "write" => format!("path={:?}", truncate_chars(&str_field(&inp, "path"), 100)),
+            "report_issue" => format!("internal title={:?}", truncate_chars(&str_field(&inp, "title"), 80)),
+            "prepare_handoff" => "internal handoff selector".to_string(),
+            _ => String::new(),
+        };
+        if detail.is_empty() {
+            items.push(name.to_string());
+        } else {
+            items.push(format!("{name} ({detail})"));
+        }
+    }
+    let mut out = format!("Harness receipt — your previous turn native tool calls: {}.", items.join(", "));
+    if tool_calls.iter().any(|c| c.get("name").and_then(Value::as_str) == Some("prepare_handoff")) {
+        out.push_str(" Note: prepare_handoff outside an active navigator reset request is a no-op and returns no command output.");
+    }
+    out
 }
 
 fn response_from_tools(out: LlmCallOutput) -> AgentResponse {
@@ -1324,6 +1362,7 @@ impl LlmAgent {
                 last_driver_actions: String::new(),
                 pending_windows: Vec::new(),
                 pending_acks: Vec::new(),
+                last_call_receipt: String::new(),
                 last_prompt_tokens: 0,
                 current_task_order: Vec::new(),
             }),
@@ -1331,11 +1370,13 @@ impl LlmAgent {
                 initialized: false,
                 steps: 0,
                 history: Vec::new(),
+                last_prompt_tokens: 0,
                 last_state_note: String::new(),
                 ask_streak: 0,
             })),
             backlog: Arc::new(Mutex::new(Vec::new())),
             max_context_tokens: parse_max_context_tokens(std::env::var("TAI_DRIVER_MAX_TOKENS").ok().as_deref()),
+            nav_max_context_tokens: parse_max_context_tokens(std::env::var("TAI_NAV_MAX_TOKENS").ok().as_deref()),
             nav_worker: OnceLock::new(),
             consecutive_finish_timeouts: AtomicU32::new(0),
         })
@@ -1526,7 +1567,7 @@ impl LlmAgent {
                 prep_msgs,
                 tools_schema(),
                 self.max_tokens,
-                Some(ToolChoice::tool("prepare_handoff")),
+                Some(ToolChoice::any()),
             )
             .await
         {
@@ -1631,7 +1672,7 @@ impl LlmAgent {
         let mut carry_body = String::new();
         if handoff_carry_is_empty(&files, &commands) {
             warn!("handoff still has 0 files and 0 commands after review — injecting git status/diff fallback");
-            for cmd in ["git status --short", "git diff --stat"] {
+            for cmd in ["cd work && git status --short", "cd work && git diff --stat"] {
                 let out = backend.run("handoff-fallback", cmd).await;
                 let _ = writeln!(
                     carry_body,
@@ -1928,6 +1969,9 @@ impl NavWorkerRuntime {
 
         let (dec, assistant_record, new_state_note, chain_summary) = match call_res {
             Ok(out) => {
+                if let Ok(mut ni) = self.nav_inner.lock() {
+                    ni.last_prompt_tokens = last_prompt_tokens_from_usage(out.usage);
+                }
                 let mut parsed: Option<(NavDecision, String, String, String)> = None;
                 for c in &out.tool_calls {
                     let name = c.get("name").and_then(Value::as_str).unwrap_or("");
@@ -2157,7 +2201,11 @@ impl Agent for LlmAgent {
                         uniq_windows.push(w.clone());
                     }
                 }
-                let results_base = Self::render_results_message(state, &uniq_windows);
+                let mut results_base = Self::render_results_message(state, &uniq_windows);
+                if !inner.last_call_receipt.is_empty() {
+                    results_base = format!("{}\n\n{results_base}", inner.last_call_receipt);
+                    inner.last_call_receipt.clear();
+                }
                 let results_msg = drain_acks_into_message(&results_base, &mut inner.pending_acks);
                 inner.history.push(LlmMessage::user(results_msg.clone()));
                 inner.pending_windows.clear();
@@ -2301,6 +2349,14 @@ impl Agent for LlmAgent {
                 inner.original_goal.clone(),
             )
         };
+        let nav_prompt = {
+            let (nav_toks, nav_msgs) = self
+                .nav_inner
+                .lock()
+                .map(|ni| (ni.last_prompt_tokens, ni.history.len()))
+                .unwrap_or((0, 0));
+            format!("{nav_prompt}\n{}", format_nav_self_stats(nav_toks, self.nav_max_context_tokens, nav_msgs))
+        };
         mailbox.submit_observation(NavJobRequest {
             obs: nav_prompt.clone(),
             original_goal: original_goal_for_nav.clone(),
@@ -2327,6 +2383,7 @@ impl Agent for LlmAgent {
         let mut resp: AgentResponse;
         let mut report_rounds_used = 0usize;
         let mut tail_push_assistant = true;
+        let mut final_receipt: String;
 
         loop {
             let out = self
@@ -2337,6 +2394,7 @@ impl Agent for LlmAgent {
                 inner.last_prompt_tokens = prompt_tokens;
             }
             self.record_issue_calls_into_backlog(&out.tool_calls);
+            final_receipt = build_driver_turn_receipt(&out.tool_calls);
             let blocking_reports = extract_blocking_issue_reports(&out.tool_calls);
 
             assistant_hist = assistant_history_text(&out);
@@ -2583,6 +2641,7 @@ impl Agent for LlmAgent {
             inner.pending_windows = pending_windows;
             inner.last_driver_prose = truncate_chars(&last_prose_for_nav, 2_000);
             inner.last_driver_actions = assistant_hist.clone();
+            inner.last_call_receipt = final_receipt;
             if tail_push_assistant {
                 inner.history.push(LlmMessage::assistant(assistant_hist));
             }
@@ -2687,18 +2746,31 @@ REPLACE",
     }
 
     #[test]
-    fn test_assistant_history_text_keeps_calls_with_prose() {
-        let long_search = "x".repeat(600);
+    fn test_assistant_history_text_keeps_prose_clean_and_receipt_in_user() {
         let out = LlmCallOutput {
             text: "Applying fix".into(),
             reasoning: String::new(),
-            tool_calls: vec![json!({"name": "edit", "input": {"path": "work/a.rs", "search": long_search, "replace": "y"}})],
+            tool_calls: vec![json!({"name": "edit", "input": {"path": "work/a.rs", "search": "foo", "replace": "y"}})],
             usage: LlmUsage::default(),
         };
-        let hist = assistant_history_text(&out);
-        assert!(hist.contains("Applying fix"));
-        assert!(hist.contains(&long_search));
-        assert!(hist.contains("you made these calls yourself"));
+        assert_eq!(assistant_history_text(&out), "Applying fix");
+        let receipt = build_driver_turn_receipt(&out.tool_calls);
+        assert!(receipt.contains("edit (path="));
+        assert!(receipt.contains("work/a.rs"));
+
+        let zero = LlmCallOutput { text: "just prose".into(), reasoning: String::new(), tool_calls: Vec::new(), usage: LlmUsage::default() };
+        assert_eq!(assistant_history_text(&zero), "just prose");
+        assert!(build_driver_turn_receipt(&[]).contains("NO native tool calls"));
+    }
+
+    #[test]
+    fn test_format_nav_self_stats() {
+        let line = format_nav_self_stats(52_000, 262_144, 36);
+        assert!(line.contains("nav_context_tokens=52000"));
+        assert!(line.contains("nav_context_pct=19%"));
+        assert!(line.contains("phase_chain_summary"));
+        let zero = format_nav_self_stats(0, 262_144, 3);
+        assert!(zero.contains("nav_context_tokens=0 (before first nav call)"));
     }
 
     #[test]
@@ -2968,6 +3040,7 @@ REPLACE",
             last_driver_actions: "actions".into(),
             pending_windows: Vec::new(),
             pending_acks: Vec::new(),
+            last_call_receipt: String::new(),
             last_prompt_tokens: 0,
             current_task_order: Vec::new(),
         }
